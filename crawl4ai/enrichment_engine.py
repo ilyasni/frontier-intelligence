@@ -104,6 +104,7 @@ MAX_CONCURRENT = 3
 RATE_LIMIT_PER_HOST = 10   # requests/min
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 USER_AGENT = "FrontierIntelligence/1.0 (RSS/Web enrichment)"
+BROWSER_CLOSE_TIMEOUT = 10  # сек на close/stop одного объекта playwright
 # Маршрутизация вынесена в shared/crawl_routing.py — см. пояснение там.
 
 
@@ -143,6 +144,31 @@ class EnrichmentEngine:
         if self._playwright is not None:
             await self._playwright.stop()
             self._playwright = None
+
+    async def reset_browser(self) -> None:
+        """Выбросить браузер целиком; следующий краул поднимет новый.
+
+        Зовётся, когда URL не уложился в бюджет. Ссылки обнуляются ДО закрытия:
+        если close/stop сами повиснут, их бросаем по таймауту, а краулер
+        продолжает на свежем браузере. Недозакрытый chromium в таком случае
+        остаётся сиротой — это дешевле, чем стоящий стрим.
+        """
+        context, browser, pw = self._browser_context, self._browser, self._playwright
+        self._browser_context = None
+        self._browser = None
+        self._playwright = None
+        for name, obj, method in (
+            ("context", context, "close"),
+            ("browser", browser, "close"),
+            ("playwright", pw, "stop"),
+        ):
+            if obj is None:
+                continue
+            try:
+                await asyncio.wait_for(getattr(obj, method)(), timeout=BROWSER_CLOSE_TIMEOUT)
+            except Exception as exc:
+                log.warning("Browser reset step failed", step=name, error=str(exc))
+        log.info("Browser reset")
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -261,7 +287,14 @@ class EnrichmentEngine:
             return status, html.encode("utf-8", errors="ignore")
         finally:
             if page is not None:
-                await page.close()
+                # С таймаутом и без проброса: этот finally исполняется и при
+                # отмене по бюджету URL (crawl4ai_service.URL_BUDGET_SEC). Голый
+                # `await page.close()` на заклинившем рендерере повесил бы саму
+                # отмену, и бюджет не спас бы ничего.
+                try:
+                    await asyncio.wait_for(page.close(), timeout=BROWSER_CLOSE_TIMEOUT)
+                except Exception as exc:
+                    log.warning("Page close failed", url=url, error=str(exc))
 
     def _extract_og(self, soup: BeautifulSoup) -> dict:
         og = {}

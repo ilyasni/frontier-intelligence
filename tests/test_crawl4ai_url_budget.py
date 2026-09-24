@@ -1,0 +1,139 @@
+"""Бюджет на один URL в crawl4ai.
+
+22.09.2026 краулер повис внутри enrich_url и 40 часов не читал stream:posts:crawl:
+процесс жив, рестартов ноль, лог пуст. Тесты держат два свойства фикса:
+зависший URL не останавливает событие, а заклинивший page.close не вешает
+саму отмену.
+"""
+import asyncio
+import importlib.util
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+pytest.importorskip("playwright")
+pytest.importorskip("sqlalchemy")
+pytest.importorskip("aiohttp")
+pytest.importorskip("bs4")
+
+_ROOT = Path(__file__).resolve().parents[1] / "crawl4ai"
+
+
+def _load(name: str, filename: str, extra_modules: dict | None = None):
+    # Пакет `crawl4ai` в conftest целиком подменён MagicMock (tests/stub_policy.py),
+    # и заглушка не пакет: обычный импорт подмодуля падает. Грузим модуль по пути
+    # под своим именем, а `crawl4ai.enrichment_engine` для сервиса подкладываем
+    # в sys.modules только на время загрузки.
+    spec = importlib.util.spec_from_file_location(name, _ROOT / filename)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, extra_modules or {}):
+        spec.loader.exec_module(module)
+    return module
+
+
+enrichment_engine = _load("_c4_engine_under_test", "enrichment_engine.py")
+crawl4ai_service = _load(
+    "_c4_service_under_test",
+    "crawl4ai_service.py",
+    {"crawl4ai.enrichment_engine": enrichment_engine},
+)
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.acked: list[str] = []
+        self.added: list[str] = []
+
+    async def xack(self, stream, group, msg_id):
+        self.acked.append(msg_id)
+
+    async def xadd(self, stream, data):
+        self.added.append(stream)
+
+
+class _HangingEngine:
+    def __init__(self):
+        self.calls: list[str] = []
+        self.resets = 0
+
+    async def enrich_url(self, url, workspace_id, post_id):
+        self.calls.append(url)
+        if "hang" in url:
+            await asyncio.Event().wait()  # никогда не вернётся
+        return None
+
+    async def reset_browser(self):
+        self.resets += 1
+
+
+def _service(engine) -> crawl4ai_service.Crawl4AIService:
+    svc = crawl4ai_service.Crawl4AIService.__new__(crawl4ai_service.Crawl4AIService)
+    svc.redis = _FakeRedis()
+    svc.engine = engine
+    return svc
+
+
+def test_hanging_url_does_not_block_the_event(monkeypatch):
+    monkeypatch.setattr(crawl4ai_service, "URL_BUDGET_SEC", 0.05)
+    engine = _HangingEngine()
+    svc = _service(engine)
+    data = {"post_id": "p1", "urls": '["https://a.example/hang", "https://b.example/ok"]'}
+
+    asyncio.run(asyncio.wait_for(svc.process_event("1-0", data), timeout=5))
+
+    assert engine.calls == ["https://a.example/hang", "https://b.example/ok"]
+    assert engine.resets == 1
+    assert svc.redis.acked == ["1-0"]
+
+
+class _StuckPage:
+    async def goto(self, url, **kw):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        await asyncio.Event().wait()
+
+
+class _Context:
+    async def new_page(self):
+        return _StuckPage()
+
+
+def test_stuck_page_close_does_not_hang_cancellation(monkeypatch):
+    monkeypatch.setattr(enrichment_engine, "BROWSER_CLOSE_TIMEOUT", 0.05)
+    engine = enrichment_engine.EnrichmentEngine.__new__(enrichment_engine.EnrichmentEngine)
+
+    async def _ctx():
+        return _Context()
+
+    engine._ensure_browser_context = _ctx
+
+    async def run():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine._browser_fetch("https://x.example"), timeout=0.05)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+class _StuckCloser:
+    async def close(self):
+        await asyncio.Event().wait()
+
+    async def stop(self):
+        await asyncio.Event().wait()
+
+
+def test_reset_browser_drops_references_even_if_close_hangs(monkeypatch):
+    monkeypatch.setattr(enrichment_engine, "BROWSER_CLOSE_TIMEOUT", 0.05)
+    engine = enrichment_engine.EnrichmentEngine.__new__(enrichment_engine.EnrichmentEngine)
+    engine._browser_context = _StuckCloser()
+    engine._browser = _StuckCloser()
+    engine._playwright = _StuckCloser()
+
+    asyncio.run(asyncio.wait_for(engine.reset_browser(), timeout=5))
+
+    assert engine._browser_context is None
+    assert engine._browser is None
+    assert engine._playwright is None

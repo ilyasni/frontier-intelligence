@@ -29,6 +29,13 @@ GROUP = "crawl4ai_workers"
 # 84 рестарта за 45 суток дали ровно 85 записей.
 CONSUMER = consumer_name("crawl4ai")
 CLAIM_IDLE_MS = 120_000   # 2 min — crawl tasks can take longer
+# Жёсткий потолок на один URL. 22.09.2026 в 14:28 UTC краулер повис внутри
+# enrich_url и молчал 40 часов: процесс жив, рестартов ноль, лог пуст, пять
+# сообщений в PEL. Таймауты были только у page.goto и у aiohttp — у new_page,
+# content, title и close их нет, и один заклинивший chromium останавливал весь
+# стрим. Потолок выше самого долгого ЗАКОННОГО пути: aiohttp 30 с плюс сон по
+# 429 до 120 с; браузерный путь — goto 45 с + 4 с ожидания.
+URL_BUDGET_SEC = 180
 
 
 class Crawl4AIService:
@@ -107,9 +114,19 @@ class Crawl4AIService:
                 log.info("Shell host skipped", url=url, post_id=post_id)
                 continue
             try:
-                result = await self.engine.enrich_url(url, workspace_id, post_id)
+                result = await asyncio.wait_for(
+                    self.engine.enrich_url(url, workspace_id, post_id),
+                    timeout=URL_BUDGET_SEC,
+                )
                 if result:
                     results.append(result)
+            except asyncio.TimeoutError:
+                # Зависание почти наверняка в браузере: пересобираем его, иначе
+                # следующий URL упрётся в тот же заклинивший контекст.
+                note_crawl_outcome("url_budget_exceeded")
+                log.warning("Crawl URL budget exceeded, resetting browser",
+                            url=url, post_id=post_id, budget_sec=URL_BUDGET_SEC)
+                await self.engine.reset_browser()
             except Exception as exc:
                 log.warning("Crawl failed", url=url, post_id=post_id, error=str(exc))
 
