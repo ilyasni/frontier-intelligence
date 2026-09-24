@@ -1,5 +1,6 @@
 """Crawl4AI enrichment engine — HTTP crawling with BS4, OG extraction, Redis cache, S3 storage."""
 import asyncio
+import re
 import gzip
 import hashlib
 import json
@@ -25,6 +26,52 @@ from shared.crawl_routing import (
     is_browser_host,
 )
 from shared.s3 import make_s3_client
+
+
+_ARTICLE_BODY_CLASS_RE = re.compile(
+    r"(article__body|article-body|articleBody|post-content|post__content|entry-content|"
+    r"js-mediator-article|b-article|content__article)",
+    re.I,
+)
+
+# «## Комментарии(1)», «## Comments», «### комментарии» — граница конца статьи.
+_COMMENTS_HEADING_RE = re.compile(r"^#{2,4}\s*(комментари|comments?)", re.I)
+
+
+def _is_shell_page(title: str, markdown: str) -> bool:
+    """Стена «Ваш браузер устарел» ВКонтакте, отданная с кодом 200.
+
+    Ремень к подтяжкам `is_shell_host`: редирект может привести на VK и с
+    другого хоста. Конъюнкция двух фраз обязательна — одиночное «ВКонтакте»
+    встречается в настоящих статьях о платформе. Замер по 107k краулов:
+    точный заголовок или пара фраз метят все 471 сохранённую стену и ни одной
+    статьи.
+    """
+    if title.strip() == "ВКонтакте | ВКонтакте":
+        return True
+    return "Ваш браузер устарел" in markdown and "Обновите свой браузер" in markdown
+
+
+def _is_block_page(title: str, html: str) -> bool:
+    """Страница блокировки Cloudflare (ошибка 1020), отданная с кодом 200.
+
+    Разбор 23.08.2026: 3 466 краулов сохранились как успешные, хотя вместо статьи
+    приехало «Sorry, you have been blocked». Их текст прошёл извлечение сущностей,
+    и восемь понятий этой заглушки (Cloudflare, Cloudflare Ray ID, security service,
+    online attacks, malformed data, SQL command, IP address, medium.com) стали
+    сильнейшими рёбрами графа ко-встречаемости.
+
+    Проверка намеренно ТРЕБУЕТ ОБА маркера. Одного слова «Cloudflare» мало:
+    в корпусе 176 настоящих статей про саму компанию (увольнения, спор с Max),
+    и они обязаны проходить. Замер по 107 153 краулам: строк, где есть
+    «Cloudflare Ray ID», но нет «you have been blocked», — ноль; обратных — тоже
+    ноль. То есть конъюнкция не теряет ни одной заглушки и не задевает ни одной
+    статьи.
+    """
+    if title.strip() == "Attention Required! | Cloudflare":
+        return True
+    lowered = html.lower()
+    return "cloudflare ray id" in lowered and "you have been blocked" in lowered
 
 
 def _http_reason(status: int, *, browser: bool = False) -> str:
@@ -197,12 +244,19 @@ class EnrichmentEngine:
         page: Optional[Page] = None
         try:
             page = await context.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
             await page.wait_for_timeout(4_000)
             html = await page.content()
             title = await page.title()
-            status = 200
+            # Настоящий код ответа, а не выдуманный. До 23.08.2026 здесь стояло
+            # безусловное `status = 200`: результат page.goto() отбрасывался, и
+            # страница-заглушка приезжала как успешная. Прямая (aiohttp) ветка
+            # рядом отсекает всё, кроме 200, — две ветки расходились в политике.
+            status = response.status if response is not None else 200
             if "Just a moment" in title or "cf-browser-verification" in html.lower():
+                # Челлендж Cloudflare отдаётся с кодом 200 — распознаём по разметке.
+                status = 403
+            elif _is_block_page(title, html):
                 status = 403
             return status, html.encode("utf-8", errors="ignore")
         finally:
@@ -256,13 +310,40 @@ class EnrichmentEngine:
         lang = "ru" if any(ord(c) > 127 for c in content[:200]) else "en"
         return {"title": title, "description": desc, "lang": lang}
 
+    def _select_article_root(self, soup: BeautifulSoup):
+        """Контейнер самой статьи — или весь документ, если разметка его не выделяет.
+
+        До 24.08.2026 разбор шёл по всему документу: снимались script/style/nav/
+        header/footer/aside, а дальше брались ВСЕ заголовки и абзацы подряд.
+        Блок «читайте также» у ixbt лежит в обычных div, а не в aside, поэтому
+        в текст статьи подмешивались куски ЧУЖИХ статей. В графе ко-встречаемости
+        это дало пары вроде «Infinix GT 50 Pro — Ryzen 9 9950X3D2» весом 1617:
+        товары, которые рядом не упоминались нигде, кроме врезки на странице.
+
+        Порядок кандидатов — от самого надёжного признака к самому общему.
+        Возврат к целому документу оставлен намеренно: на сайтах без семантической
+        разметки поведение остаётся прежним, то есть правка не может обнулить
+        извлечение там, где оно работало.
+        """
+        for finder in (
+            lambda: soup.find("article"),
+            lambda: soup.find(attrs={"itemprop": "articleBody"}),
+            lambda: soup.find("main"),
+            lambda: soup.find(class_=_ARTICLE_BODY_CLASS_RE),
+        ):
+            node = finder()
+            if node is not None and node.get_text(strip=True):
+                return node
+        return soup
+
     def _to_markdown(self, soup: BeautifulSoup) -> str:
         """Convert main content to simple markdown."""
         # Remove scripts, styles, nav
         for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
             tag.decompose()
+        root = self._select_article_root(soup)
         lines = []
-        for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote"]):
+        for el in root.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote"]):
             text = el.get_text(strip=True)
             if not text:
                 continue
@@ -281,6 +362,14 @@ class EnrichmentEngine:
                 lines.append(f"> {text}")
             else:
                 lines.append(text)
+
+        # Хвост после заголовка комментариев — это уже не статья: у ixbt следом
+        # идёт лента «читайте также», и её текст попадал в те же 2000 символов
+        # md_excerpt, что и статья. Режем по границе, если она нашлась.
+        for i, line in enumerate(lines):
+            if _COMMENTS_HEADING_RE.match(line):
+                lines = lines[:i]
+                break
         return "\n\n".join(lines)
 
     async def _upload_to_s3(self, workspace_id: str, url_hash: str,
@@ -384,6 +473,10 @@ class EnrichmentEngine:
                 og = self._extract_og(soup)
                 meta = self._extract_meta(soup, content)
                 markdown = self._to_markdown(soup)
+                if _is_shell_page(meta.get("title") or "", markdown):
+                    log.info("Shell page detected", url=url)
+                    note_crawl_outcome("shell_page")
+                    return None
                 word_count = len(content.split())
 
                 # S3 storage (non-blocking, errors are soft)

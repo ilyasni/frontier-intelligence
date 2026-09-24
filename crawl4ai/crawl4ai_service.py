@@ -11,6 +11,8 @@ from sqlalchemy.orm import sessionmaker
 
 from crawl4ai.enrichment_engine import EnrichmentEngine
 from shared.config import get_settings
+from shared.crawl_routing import is_shell_host
+from shared.metrics import note_crawl_outcome
 from shared.db_stale_retry import run_twice_on_stale_pool
 from shared.redis_client import RedisClient
 from shared.reindex import STREAM_POSTS_REINDEX, build_post_reindex_event
@@ -98,6 +100,12 @@ class Crawl4AIService:
 
         results = []
         for url in urls:
+            if is_shell_host(url):
+                # Футерная самоссылка канала (vk.com / max.ru / t.me): там нет
+                # статьи, только витрина платформы. См. shared/crawl_routing.py.
+                note_crawl_outcome("shell_host", outcome="empty")
+                log.info("Shell host skipped", url=url, post_id=post_id)
+                continue
             try:
                 result = await self.engine.enrich_url(url, workspace_id, post_id)
                 if result:

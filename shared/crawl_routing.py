@@ -28,6 +28,15 @@ from urllib.parse import urlparse
 # а не расширяет область.
 BROWSER_HOST_SUFFIXES: tuple[str, ...] = ("medium.com",)
 
+# Хосты-оболочки: по этим адресам не бывает статей — только обёртки платформ.
+# Замер 24.08.2026 по сохранённым краулам: vk.com отдавал контейнерному UA
+# страницу «Ваш браузер устарел» (471 краул сохранён как успех), max.ru и t.me —
+# витрину канала с подписной плашкой. Их текст прошёл извлечение сущностей и
+# дал в графе рёбра вроде «Firefox — Opera» весом 428: браузеры из списка
+# «установите один из рекомендуемых». Ссылки на эти хосты — футерные
+# самоссылки каналов («Autonews в Telegram | VK»), краулить их бессмысленно.
+SHELL_HOST_SUFFIXES: tuple[str, ...] = ("vk.com", "max.ru", "t.me", "telegram.me")
+
 # Хосты, к которым прямой путь не работает. Множество наполняется на лету:
 # первый же таймаут помечает хост, и следующие краулы к нему идут через прокси.
 DEAD_ROUTE_SET = "crawl4ai:dead_direct_routes"
@@ -56,4 +65,18 @@ def is_browser_host(url: str) -> bool:
         return False
     return any(
         host == suffix or host.endswith("." + suffix) for suffix in BROWSER_HOST_SUFFIXES
+    )
+
+
+def is_shell_host(url: str) -> bool:
+    """Хост-оболочка (vk.com / max.ru / t.me): краул вернёт витрину, не статью.
+
+    Совпадение такое же суффиксное с точкой, как в `is_browser_host`, — и по той
+    же причине: `evilt.me.attacker.net` не должен считаться Telegram.
+    """
+    host = host_of(url)
+    if not host:
+        return False
+    return any(
+        host == suffix or host.endswith("." + suffix) for suffix in SHELL_HOST_SUFFIXES
     )
