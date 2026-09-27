@@ -376,6 +376,10 @@ services:
       HF_HOME: /cache/huggingface
       HF_HUB_CACHE: /cache/huggingface/hub
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # memswap_limit (27.09.2026): без него Docker разрешает контейнеру ещё столько же СВОПА, сколько памяти,
+    # и нехватка молча уходила в своп ноды 58 (crawl4ai держал 1.1 GiB, paddleocr 1.2 GiB) вместо видимого
+    # memcg-OOM. Теперь своп контейнера — не больше 512 MiB сверх лимита (разбор 27.09.2026: BMOS docs/handoff/2026-09-27-phone-alerts-node58-swap.md).
+    memswap_limit: 2560m
     deploy:
       resources:
         limits:
@@ -419,6 +423,8 @@ services:
       - paddleocr_models:/root/.paddleocr
     ports:
       - "127.0.0.1:${PADDLEOCR_PORT:-8008}:8008"
+    # memswap_limit: своп не больше 512 MiB сверх лимита — почему, см. у worker (27.09.2026).
+    memswap_limit: 4608m
     deploy:
       resources:
         limits:
@@ -779,6 +785,8 @@ services:
     # memory: 4g (у worker 2g) — signal_analysis для workspace=disruption материализует
     # ~23k строк emerging_signals и стабильно ловил memcg-OOM на 2g: cgroup oom_kill рос
     # каждые 8ч при RestartCount=0 и health 200, т.е. падение было полностью бесшумным.
+    # memswap_limit: своп не больше 512 MiB сверх лимита — почему, см. у worker (27.09.2026).
+    memswap_limit: 4608m
     deploy:
       resources:
         limits:
@@ -813,10 +821,13 @@ services:
       S3_BUCKET_NAME: ${S3_BUCKET_NAME}
       S3_REGION: ${S3_REGION:-ru-central-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # memswap_limit: своп не больше 512 MiB сверх лимита — почему, см. у worker (27.09.2026).
+    # 2g -> 3g: без свопа прежний лимит означал бы OOM браузера на рабочем наборе ~2.5 GiB.
+    memswap_limit: 3584m
     deploy:
       resources:
         limits:
-          memory: 2g
+          memory: 3g
     depends_on:
       redis:
         condition: service_started

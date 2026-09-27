@@ -12,6 +12,30 @@
 
 set -uo pipefail
 
+# СВОЯ CGROUP ДЛЯ БЭКАПА (27.09.2026). Каждую ночь этот скрипт за пять минут раздувал page cache
+# на 2–5 GiB: снапшот Qdrant 3.4 GiB качается сюда же, pg_dump ~0.9 GiB, tar Neo4j. Лимита CT109 на
+# ноде 58 (22 GiB) это не достигает, поэтому кэш вытеснял глобальный reclaim ноды — и уводил в своп
+# рабочие страницы соседей: +0.4…1.5 GiB свопа ноды за ночь, NodeSwapCritical каждое утро в 03:50Z
+# (разбор 27.09.2026: BMOS docs/handoff/2026-09-27-phone-alerts-node58-swap.md).
+# Поэтому скрипт перезапускает себя в отдельной scope с MemoryHigh: кэш файлов, которые пишет он сам и
+# его одноразовые контейнеры (--memory ниже), вытесняется внутри своей cgroup, а не за счёт соседей.
+# Внутренний `sudo -u` нужен ради групп: systemd-run --uid теряет дополнительные группы (docker).
+# Нет sudo/systemd-run — работает как раньше. BACKUP_MEMORY_HIGH меняет потолок, BACKUP_NO_SCOPE=1 отключает.
+if [ -z "${BACKUP_IN_SCOPE:-}" ] && [ -z "${BACKUP_NO_SCOPE:-}" ] \
+   && command -v systemd-run >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  _self="$(readlink -f "$0")"
+  _pass=()
+  for _v in FRONTIER_ROOT FRONTIER_BACKUP_ROOT BACKUP_RETENTION_DAYS BACKUP_HELPER_IMG \
+            BACKUP_QDRANT_ALL QDRANT_BACKUP_EXCLUDE QDRANT_OWN_CORPUS_COLLECTION; do
+    # ${v+x}, а не ${v:-}: у QDRANT_BACKUP_EXCLUDE пустое значение и «не задано» различаются.
+    if [ -n "${!_v+x}" ]; then _pass+=("$_v=${!_v}"); fi
+  done
+  exec sudo -n systemd-run --scope --quiet \
+       -p MemoryHigh="${BACKUP_MEMORY_HIGH:-1G}" -p MemorySwapMax=0 \
+       -- sudo -u "$(id -un)" -- env BACKUP_IN_SCOPE=1 HOME="$HOME" PATH="$PATH" "${_pass[@]}" \
+       bash "$_self" "$@"
+fi
+
 ROOT="${FRONTIER_ROOT:-/opt/frontier-intelligence}"
 # Бэкапы: in-repo (ilyasni владеет; /opt root-only). Исключены из build-context (.dockerignore) и rsync (.rsync-exclude).
 BACKUP_ROOT="${FRONTIER_BACKUP_ROOT:-$ROOT/backups}"
@@ -183,7 +207,7 @@ fi
 
 # --- 3. Neo4j (best-effort tar тома; Community без онлайн-дампа) ---
 step "neo4j"
-if docker run --rm \
+if docker run --rm --memory 512m --memory-swap 512m \
       -v frontier-intelligence_neo4j_data:/data:ro \
       -v "$DEST":/backup \
       "$HELPER_IMG" sh -c 'tar czf /backup/neo4j_data.tar.gz -C /data .' 2>>"$LOG" \
@@ -224,7 +248,7 @@ fi
 step "s3 upload"
 if [ -n "${S3_BUCKET_NAME:-}" ] && [ -n "${S3_ENDPOINT_URL:-}" ]; then
   WORKER_IMG="$(docker inspect --format '{{.Config.Image}}' frontier-intelligence-worker-1 2>/dev/null)"
-  if [ -n "$WORKER_IMG" ] && docker run --rm \
+  if [ -n "$WORKER_IMG" ] && docker run --rm --memory 512m --memory-swap 512m \
         --env-file "$ROOT/.env" \
         -v "$ROOT/scripts:/scripts:ro" \
         -v "$DEST:/backup:ro" \
