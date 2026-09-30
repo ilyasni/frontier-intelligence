@@ -61,4 +61,6 @@ admin/mcp/worker; overlay-сборки шли поверх прежних обр
 
 ## Риски отката
 
-Откат = вернуть `:pre-cleanenv-20260930` в `:latest` и compose из бэкапа — это вернёт и секреты в контейнеры.
+Отката на прежние образы нет: они удалены вместе с секретами. При сбое сервиса — пересборка на чистой
+базе `scripts/server-build-stack.sh <svc>` (проверка `check_image_env.py` встроена). Compose до правки mcp —
+`docker-compose.yml.bak-pre-cleanenv-20260930` на сервере.
