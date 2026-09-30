@@ -70,7 +70,7 @@ async def _get_access_token(settings: Settings) -> tuple[str, float]:
 
         async with httpx.AsyncClient(
             timeout=30,
-            verify=settings.gigachat_verify_ssl_certs,
+            verify=settings.gigachat_tls_verify,
             follow_redirects=True,
         ) as client:
             resp = await client.post(
@@ -128,7 +128,7 @@ async def fetch_gigachat_balance() -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(
             timeout=30,
-            verify=settings.gigachat_verify_ssl_certs,
+            verify=settings.gigachat_tls_verify,
         ) as client:
             resp = await client.get(
                 url,

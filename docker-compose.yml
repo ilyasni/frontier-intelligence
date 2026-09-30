@@ -131,7 +131,8 @@ services:
       GIGACHAT_MODEL: ${GIGACHAT_MODEL:-}
       GIGACHAT_MAX_RETRIES: ${GIGACHAT_MAX_RETRIES:-3}
       GIGACHAT_RETRY_BACKOFF_FACTOR: ${GIGACHAT_RETRY_BACKOFF_FACTOR:-0.5}
-      GIGACHAT_VERIFY_SSL_CERTS: ${GIGACHAT_VERIFY_SSL_CERTS:-False}
+      GIGACHAT_VERIFY_SSL_CERTS: ${GIGACHAT_VERIFY_SSL_CERTS:-True}
+      GIGACHAT_CA_BUNDLE_FILE: /etc/gigachat/russian_trusted_root_ca.crt
       GPT2GIGA_HOST: 0.0.0.0
       GPT2GIGA_PROXY_PORT: 8090
       GPT2GIGA_LOG_LEVEL: ${GPT2GIGA_LOG_LEVEL:-INFO}
@@ -140,6 +141,9 @@ services:
       GPT2GIGA_PASS_MODEL: ${GPT2GIGA_PASS_MODEL:-True}
       GPT2GIGA_ENABLE_IMAGES: ${GPT2GIGA_ENABLE_IMAGES:-True}
       GPT2GIGA_VERBOSE: "False"
+    # Корень Минцифры для проверки TLS к GigaChat (config/certs/README.md).
+    volumes:
+      - ./config/certs/russian_trusted_root_ca.crt:/etc/gigachat/russian_trusted_root_ca.crt:ro
     ports:
       - "127.0.0.1:8090:8090"
     # Liveness: порт слушает (не зависит от ответа GigaChat на /v1/models)
@@ -696,7 +700,8 @@ services:
       GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
       GIGACHAT_BASE_URL: ${GIGACHAT_BASE_URL:-https://gigachat.devices.sberbank.ru/api/v1}
       GIGACHAT_AUTH_URL: ${GIGACHAT_AUTH_URL:-https://ngw.devices.sberbank.ru:9443/api/v2/oauth}
-      GIGACHAT_VERIFY_SSL_CERTS: ${GIGACHAT_VERIFY_SSL_CERTS:-False}
+      GIGACHAT_VERIFY_SSL_CERTS: ${GIGACHAT_VERIFY_SSL_CERTS:-True}
+      GIGACHAT_CA_BUNDLE_FILE: /app/config/certs/russian_trusted_root_ca.crt
       GIGACHAT_MODEL_LITE: ${GIGACHAT_MODEL_LITE:-GigaChat-2}
       GIGACHAT_MODEL: ${GIGACHAT_MODEL:-GigaChat-2}
       GIGACHAT_MODEL_PRO: ${GIGACHAT_MODEL_PRO:-GigaChat-2-Pro}

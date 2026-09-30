@@ -1,13 +1,12 @@
 """
-Запуск gpt2giga через subprocess: патч SSL в родительском процессе + флаги CLI для дочернего
-(как в telegram-assistant/run_gpt2giga.py; execvp сбрасывает эффект import disable_ssl).
+Запуск gpt2giga с флагами CLI из переменных окружения.
+
+TLS к GigaChat проверяется всегда, когда не выключен явно: хосты Сбера подписаны Russian Trusted
+Root CA, его путь приходит в GIGACHAT_CA_BUNDLE_FILE (compose монтирует config/certs). Прежний
+обходной патч disable_ssl.py убран: без проверки ключ авторизации уходил в OAuth кому угодно на пути.
 """
 import os
 import subprocess
-import sys
-
-sys.path.insert(0, "/app")
-import disable_ssl  # noqa: F401, E402
 
 
 def _env_bool(name: str, default: str) -> bool:
@@ -29,7 +28,8 @@ def main() -> int:
         "GIGACHAT_BASE_URL",
         "https://gigachat.devices.sberbank.ru/api/v1",
     )
-    verify_ssl = _env_bool("GIGACHAT_VERIFY_SSL_CERTS", "False")
+    verify_ssl = _env_bool("GIGACHAT_VERIFY_SSL_CERTS", "True")
+    ca_bundle = os.getenv("GIGACHAT_CA_BUNDLE_FILE", "").strip()
 
     args: list[str] = [
         "gpt2giga",
@@ -60,9 +60,8 @@ def main() -> int:
     if _env_bool("GPT2GIGA_VERBOSE", "False"):
         args.extend(["--proxy.log-level", "DEBUG"])
 
-    creds = os.getenv("GIGACHAT_CREDENTIALS")
-    if creds:
-        args.extend(["--gigachat.credentials", creds])
+    # Ключ не передаём аргументом: argv виден в /proc и `ps` на хосте. gpt2giga читает
+    # GIGACHAT_CREDENTIALS из окружения сам (pydantic-settings, env_prefix gigachat_).
 
     scope = os.getenv("GIGACHAT_SCOPE")
     if scope:
@@ -72,12 +71,12 @@ def main() -> int:
         args.extend(["--gigachat.model", gigachat_model])
 
     env = os.environ.copy()
-    env.setdefault("PYTHONHTTPSVERIFY", "0" if not verify_ssl else "1")
-    if not verify_ssl:
-        env.setdefault("CURL_CA_BUNDLE", "")
-        env.setdefault("REQUESTS_CA_BUNDLE", "")
-        env.setdefault("SSL_CERT_FILE", "")
-    env["GIGACHAT_VERIFY_SSL_CERTS"] = "True" if verify_ssl else "False"
+    if verify_ssl and ca_bundle:
+        args.extend(["--gigachat.ca-bundle-file", ca_bundle])
+    else:
+        # SDK gigachat: заданный ca_bundle_file перекрывает verify_ssl_certs=False — явный
+        # откат проверки иначе не сработал бы.
+        env.pop("GIGACHAT_CA_BUNDLE_FILE", None)
 
     proc = subprocess.run(args, env=env)
     return int(proc.returncode)

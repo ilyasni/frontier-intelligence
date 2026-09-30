@@ -73,7 +73,11 @@ class Settings(BaseSettings):
     )
     gigachat_credentials: str = Field("", alias="GIGACHAT_CREDENTIALS")
     gigachat_scope: str = Field("GIGACHAT_API_PERS", alias="GIGACHAT_SCOPE")
-    gigachat_verify_ssl_certs: bool = Field(False, alias="GIGACHAT_VERIFY_SSL_CERTS")
+    # Хосты GigaChat подписаны Russian Trusted Root CA (Минцифры), которого нет ни в certifi, ни в
+    # Debian. Без него проверка падает — раньше её выключали, и ключ авторизации уходил в OAuth без
+    # проверки сервера. Теперь проверка включена, корень — config/certs/russian_trusted_root_ca.crt.
+    gigachat_verify_ssl_certs: bool = Field(True, alias="GIGACHAT_VERIFY_SSL_CERTS")
+    gigachat_ca_bundle_file: str = Field("", alias="GIGACHAT_CA_BUNDLE_FILE")
     gigachat_embeddings_model: str = Field("EmbeddingsGigaR", alias="GIGACHAT_EMBEDDINGS_MODEL")
     wormsoft_api_base: str = Field("https://ai.wormsoft.ru/api/gpt", alias="WORMSOFT_API_BASE")
     wormsoft_api_key: str = Field("", alias="WORMSOFT_API_KEY")
@@ -710,6 +714,13 @@ class Settings(BaseSettings):
     def configured_embedding_dim_matches_model(self) -> bool:
         expected = expected_embedding_dim(self.gigachat_embeddings_model)
         return expected is None or expected == self.embed_dim
+
+    @property
+    def gigachat_tls_verify(self) -> bool | str:
+        """Значение `verify` для httpx-клиентов, которые ходят в GigaChat напрямую."""
+        if self.gigachat_verify_ssl_certs and self.gigachat_ca_bundle_file:
+            return self.gigachat_ca_bundle_file
+        return self.gigachat_verify_ssl_certs
 
 
 @lru_cache
