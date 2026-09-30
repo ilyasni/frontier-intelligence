@@ -1,0 +1,95 @@
+# Memory Index
+
+## Project
+- [ops_redis_oom_stream_trim.md](ops_redis_oom_stream_trim.md) — 31.07.26 Redis OOM (стримы без тримминга) положил ingest+enrichment+поиск на 9ч
+- [project_daily_alert_triage_loop.md](project_daily_alert_triage_loop.md) — ежедневный loop разбора алертов (планировщик Claude Code → ntfy+лог; Telegram до 09.09); **27.09:** Stale + здоровый стек = станция была выключена, 25–27.09 пропали сутки подряд (Stale 78ч); SKILL.md и alert-triage.md переведены на ntfy
+- [ops_restore_drill.md](ops_restore_drill.md) — восстановление из бэкапа (04.08.26): restore-stack.sh, **RTO БД 84с**; грабли
+- [ops_s3_bucket_quota_backups.md](ops_s3_bucket_quota_backups.md) — bucket-467940, квота 15G: lifecycle; 02.08 бэкапились снапшоты МЁРТВЫХ коллекций Qdrant
+- [ops_llm_truncation_silent_fallback.md](ops_llm_truncation_silent_fallback.md) — missing_signals молча жил на заглушке: max_tokens 700 при потребности 725
+- [project_mcp_gateway.md](project_mcp_gateway.md) — MCP-шлюз 8102 (~19 инструментов, без auth); в проектах claude.ai недоступен принципиально…
+- [project_wormsoft_credit_plan.md](project_wormsoft_credit_plan.md) — Wormsoft тариф payed (3M/4ч); credit-guard калибруется через env в compose, не только .env
+- [ops_worker_recreate_profiles.md](ops_worker_recreate_profiles.md) — recreate worker: нужны профили worker+core, --no-deps блокируется хуком
+- [ops_code_deploy_needs_image_rebuild.md](ops_code_deploy_needs_image_rebuild.md) — код запечён в образ: правки Python требуют пересборки, rsync+restart НЕ обновляет код
+- [ops_admin_image_needs_worker_deps.md](ops_admin_image_needs_worker_deps.md) — admin-образ обязан иметь все deps worker.services.*; флапающий DNS = crash-loop
+- [ops_admin_event_loop_starvation.md](ops_admin_event_loop_starvation.md) — FrontierAdminDown бывает НЕ крэш-луп: CPU-bound джоб блокирует event-loop ~8мин
+- [project_admin_loop_offload.md](project_admin_loop_offload.md) — фикс starvation (субпроцессы); 2026-07-03 похоже задеплоен, starvation не воспроизводится
+- [project_rsi_retrospective_loop.md](project_rsi_retrospective_loop.md) — план RSI: ретро-петля weak-signal + judge/false-neg-audit/entity-res, MCP-гейт
+- [project_saas_transformation_plan.md](project_saas_transformation_plan.md) — SaaS-план: гибрид-модель, платформенные LLM-ключи, YooKassa+НПД, пакет docs/saas/
+- [project_audit_2026_07_03.md](project_audit_2026_07_03.md) — аудит 07-03 + деплой: бэкапы+cron, admin auth, порты loopback; MCP-auth отложен
+- [project_admin_rewrite.md](project_admin_rewrite.md) — админка на Vue 3 (CDN, без сборки); фронт bind-mount (live), backend — пересборка
+- [ops_admin_login_client_interceptors.md](ops_admin_login_client_interceptors.md) — «Сеть недоступна» на входе в админку — не сервер
+- [project_enrichment_poison_pending_fix.md](project_enrichment_poison_pending_fix.md) — disabled-source события застревали в enrichment PEL (FK-violation до _save_post →…
+- [ops_enrichment_throughput.md](ops_enrichment_throughput.md) — тот же алерт 13-14.07 — НЕ poison, а throughput: 1 консьюмер + reindex + выжигание бюджета…
+- [ops_wormsoft_guard_quarantine_not_budget.md](ops_wormsoft_guard_quarantine_not_budget.md) — `guard_quarantine` бывает двух природ: выгорание окна ИЛИ карантин модели после таймаутов
+- [ops_silent_analysis_failure.md](ops_silent_analysis_failure.md) — 31.07–02.08 код уехал без миграции: аналитика заморожена 54ч
+- [project_channel_spec_impl.md](project_channel_spec_impl.md) — ТЗ канала «Надо покумекать» (A-E) раскатано 03.08.26: auto_hmi, own_stake
+- [project_signal_nature_lens.md](project_signal_nature_lens.md) — signal-nature-lens (меметика/аттракция) в обоих visionary-скилах
+- [project_clustering_coverage.md](project_clustering_coverage.md) — потолок кластеризации disruption 400→2000; алерты на РЕГРЕССИЮ, не на порог
+- [project_docs_audit_2026_08_04.md](project_docs_audit_2026_08_04.md) — аудит 04.08 + **маршрут I пройден**; реестр 57 пунктов
+- [ops_alert_noise_and_silent_tools.md](ops_alert_noise_and_silent_tools.md) — заход 7: `notify: never` ≠ отсутствие метки (в blackhole ведут 2 матчера)
+- [project_audit_2026_08_06.md](project_audit_2026_08_06.md) — сверка 06.08: маршрут II пройден; сводная таблица реестра не сходилась (61 против 57)
+- [project_signal_analysis_oom_fix.md](project_signal_analysis_oom_fix.md) — OOM 28 прогонов подряд (07–16.08): не лимит, а асимметрия
+- [project_ruptures_dead_branch.md](project_ruptures_dead_branch.md) — детектор на ruptures не сработал НИ РАЗУ: два отказа под общим `except Exception`
+- [project_cluster_runs_duration_now.md](project_cluster_runs_duration_now.md) — cluster_runs не мерил длительность 5 месяцев: NOW() = начало транзакции
+- [project_cluster_quality_metrics.md](project_cluster_quality_metrics.md) — 16.08 метрики качества кластеризации: эталон уехал из tests/ в config/ (в прод-образе…
+- [project_dateless_posts_observability.md](project_dateless_posts_observability.md) — посты без `published_at` вне аналитики (1235 из 337735); алерт на СКАЧОК доли
+- [project_rsi_threshold_loop.md](project_rsi_threshold_loop.md) — ретро-петля порогов молчала 41 сутки: id предложения был вечной константой
+- [project_provenance_cosine_vectorization.md](project_provenance_cosine_vectorization.md) — 16.08 попарный косинус провенанса векторизован блочным матмулом: 1405→84 с (16.7x) при…
+- [ops_postgres_shm_size_docker.md](ops_postgres_shm_size_docker.md) — «No space left on device» от Postgres при 132 ГБ свободных = /dev/shm 64 МБ по умолчанию в…
+- [ops_pipeline_stats_missing_index_regex.md](ops_pipeline_stats_missing_index_regex.md) — нет индекса на posts.created_at → REGEXP_REPLACE считался на 296k строк ради 20
+- [ops_concept_graph_undirected_and_index.md](ops_concept_graph_undirected_and_index.md) — ненаправленный MATCH отдавал каждое ребро дважды (limit=50 → 25 уникальных) + не было…
+- [ops_crawl_block_page_junk.md](ops_crawl_block_page_junk.md) — браузерная ветка краулера выдумывала status=200
+- [ops_crawl_nav_block_junk.md](ops_crawl_nav_block_junk.md) — _to_markdown разбирал ВЕСЬ документ: блок «популярные обзоры» 3dnews лез в каждую статью
+- [ops_cyrillic_junk_menu_chrome.md](ops_cyrillic_junk_menu_chrome.md) — «кириллический мусор» был наполовину артефактом замера (cypher-shell губит кириллицу
+- [ops_xray_failover_chain_of_one.md](ops_xray_failover_chain_of_one.md) — XRAY 25.08: умерла DNS-зона апстрима (REFUSED→SERVFAIL, резолв 1/10 — отсюда «2 из 3»)
+- [ops_openrouter_403_worker_no_proxy.md](ops_openrouter_403_worker_no_proxy.md) — 27.08.26 OpenRouter как провайдер инференса мёртв ≥8 суток (193 запроса
+- [ops_cluster_quality_two_publishers.md](ops_cluster_quality_two_publishers.md) — frontier_cluster_quality пишут ДВА джоба… **✅ 14.09 разведены меткой job_kind**, правило on(workspace, job_kind)
+- [ops_cluster_split_rule_three_point_baseline.md](ops_cluster_split_rule_three_point_baseline.md) — после 14.09 SplitRising всё равно шумел (8 разборов из 14): суточная метрика, база [3d]=3 точки, у disruption/semantic 1–13 групп из 230 = пуассоновский шум; 30.09 база [5d] + гейт прироста ≥3σ, promtool-тесты; перед верой алерту переводи долю в штуки
+- [ops_ntfy_message_size_strict_limit.md](ops_ntfy_message_size_strict_limit.md) — 11.09.26 ntfy 2.28.0: тело РОВНО 4096 байт = вложение → 400 code 40014 (attachment-cache…
+- [ops_crawl_403_medium_night_flap.md](ops_crawl_403_medium_night_flap.md) — 08.09.26 ночной мигающий FrontierCrawlFailureRateHigh — не стек
+- [ops_crawl4ai_silent_hang.md](ops_crawl4ai_silent_hang.md) — 22–24.09.26 crawl4ai 40 ч висел молча (Up, 0 рестартов, лог пуст); виден только по idle в XINFO CONSUMERS; фикс — бюджет 180 с на URL + reset_browser, page.close под таймаутом
+
+## Reference
+- [ops_signal_analysis_clock_dependence.md](ops_signal_analysis_clock_dependence.md) — вывод `_signal_results` зависит от настенных часов И от длительности прогона: emerging…
+- [ops_measuring_repo_code_against_live_stack.md](ops_measuring_repo_code_against_live_stack.md) — как мерить незакоммиченный код против живых сервисов
+- [ops_frontier_search_output_size.md](ops_frontier_search_output_size.md) — search_balanced отдаёт ~120 КБ на запрос (полные тексты+crawl+OCR
+- [ops_mcp_pipeline_stats_workspace_required.md](ops_mcp_pipeline_stats_workspace_required.md) — `get_pipeline_stats` БЕЗ `workspace` даёт HTTP 500: безаргументный вызов читается как…
+- [ops_awk_int32_saturation.md](ops_awk_int32_saturation.md) — awk на сервере это mawk: printf %d насыщает на 2147483647
+- [ops_prometheus_reserved_job_label.md](ops_prometheus_reserved_job_label.md) — метка `job` принадлежит Prometheus: своя уезжает в exported_job
+- [ops_admin_user_default.md](ops_admin_user_default.md) — ADMIN_USER в серверном .env НЕТ, сервис подставляет «admin»; скрипт
+- [ops_gateway_image_build_traps.md](ops_gateway_image_build_traps.md) — пересборка шлюза 06.08: не передавалось зеркало PyPI (pypi.org мёртв, aliyun жив)
+- [ops_compose_recreate_name_conflict.md](ops_compose_recreate_name_conflict.md) — `up -d --force-recreate admin` падает на конфликте имени и оставляет сервис лежать
+- [ref_scheduler_stores.md](ref_scheduler_stores.md) — ТРИ независимых хранилища запланированных задач
+- [ref_code_conventions_gotchas.md](ref_code_conventions_gotchas.md) — worker логирует stdlib logging (не structlog); manual_jobs print()
+- [ops_running_tests.md](ops_running_tests.md) — pytest в Docker-образе ЛИБО на Windows-хосте (~16 мин); базлайн 04.08 = 908 passed
+- [ops_source_enable_is_two_actions.md](ops_source_enable_is_two_actions.md) — bootstrap перезаписывает `is_enabled` из YAML, поэтому один PATCH /toggle слетает молча
+- [ops_source_management.md](ops_source_management.md) — sources.yml частичное зеркало (~69 из ~141), bootstrap UPSERT no-delete
+- [ops_proxy_egress_cloudflare.md](ops_proxy_egress_cloudflare.md) — прямой egress к Cloudflare/Substack/Medium мёртв, rss/web нужен proxy_config xray
+- [ref_host_capacity.md](ref_host_capacity.md) — сервер 3 ядра / 22Gi; compose-лимиты: worker/admin 2g, admin cpus 1.5, paddleocr 4g
+- [ops_alerting_second_path.md](ops_alerting_second_path.md) — второй путь доставки мимо admin: chat_id это int64
+- [ops_prometheus_alert_deploy.md](ops_prometheus_alert_deploy.md) — как добавлять алерты/метрики; textfile-collector = метрика БЕЗ пересборки образа
+- [ops_last_post_age_is_published_at.md](ops_last_post_age_is_published_at.md) — FrontierNoNewPosts меряет max(COALESCE(published_at, created_at)): старая дата в фиде держит алерт при живом ingest; будущая дата (Mistral 08.09, OpenAI 12–14.09 +47ч) давала отрицательный возраст — **✅ 14.09 MAX(LEAST(published_at, created_at))**; GREATEST(0) не лечит
+- [ref_openrouter_credit_metric.md](ref_openrouter_credit_metric.md) — /key.limit_remaining ≠ баланс (реальный в /credits); X-RateLimit-Reset в МИЛЛИСЕКУНДАХ
+- [ops_llm_routing_change.md](ops_llm_routing_change.md) — как менять LLM-модели: enrichment через runtime-роутинг (hot-reload)
+- [ref_frontier_graph_source_gotchas.md](ref_frontier_graph_source_gotchas.md) — get_concept_graph = co-occurrence (не provenance)
+- [ops_claude_hooks_local.md](ops_claude_hooks_local.md) — оба PreToolUse-хука починены 16.08 (14/24 и 11/26 → 31/31 и 26/26): один искал подстроку
+- [ops_git_guard_hook.md](ops_git_guard_hook.md) — сторож force push/--no-verify: прежняя регулярка ловила «-n» подстрокой и ПРОПУСКАЛА `push…
+- [ops_three_bashes_on_path.md](ops_three_bashes_on_path.md) — три разных bash в PATH: из python subprocess `bash` уезжает в WSL → exit 127 маскируется…
+- [ops_shared_checkout_index_race.md](ops_shared_checkout_index_race.md) — серверный чекаут ОДИН на все сессии: соседняя сессия утащила мои staged-файлы в свой…
+- [ops_git_lives_on_server.md](ops_git_lives_on_server.md) — git ТОЛЬКО на сервере (локально .git нет); rsync с Windows ставит exec-бит 411 файлам
+- [ops_git_repo_tidy.md](ops_git_repo_tidy.md) — уборка 07.08: 47/48 веток → одна, репозиторий впервые упакован (14.53 → 2.23 МиБ)
+- [ops_searxng_engines_gotchas.md](ops_searxng_engines_gotchas.md) — почему gap-анализ отдавал ноль: `keep_only` фильтрует, но НЕ включает движки
+- [ops_cron_minute_step_collapse.md](ops_cron_minute_step_collapse.md) — `*/N` с N>59 в sources.yml = 60 мин: 144 источника опрашиваются в 2-6 раз чаще заявленного
+- [ops_env_no_inline_comments.md](ops_env_no_inline_comments.md) — server .env без инлайн-комментов: compose их срезает, docker run --env-file
+- [ops_frontier_single_pass_undercounts.md](ops_frontier_single_pass_undercounts.md) — один проход по корпусу систематически недобирает: 30.08 два прохода за 20 мин совпали…
+- [ops_frontier_cluster_layer_staleness.md](ops_frontier_cluster_layer_staleness.md) — search_trend_clusters без `days_back` отдаёт ИСТОРИЮ
+- [ops_missing_signals_junk_evidence.md](ops_missing_signals_junk_evidence.md) — evidence_urls у missing_signals не по теме (ураганы, бейсбол под «интерпретируемостью»)
+- [ref_emerging_signals_default_stage_filter.md](ref_emerging_signals_default_stage_filter.md) — list_emerging_signals без `stages` = только emerging (design: 0 vs 15); fading у свежих малых сигналов ≠ пик пройден
+
+## Feedback
+- [feedback_workflow_agent_budget.md](feedback_workflow_agent_budget.md) — агенты Workflow умирают РОВНО перед записью результата: класть явный бюджет + «выдай…
+- [feedback_file_transfer.md](feedback_file_transfer.md) — rsync (via wsl) для передачи файлов на сервер; scp как запасной путь
+- [ops_rsync_delete_bind_mount.md](ops_rsync_delete_bind_mount.md) — sync-push --delete снёс prometheus/textfile; dry-run их НЕ показывал (исправлено)
+- [ops_crlf_shell_scripts.md](ops_crlf_shell_scripts.md) — некоторые scripts/*.sh с CRLF → падают на сервере (set: pipefail)
+- [ops_powershell_utf8_bom.md](ops_powershell_utf8_bom.md) — .ps1 без BOM: PS 5.1 читает как ANSI, кириллица рвёт строку
+- [ops_compose_profiles_mandatory.md](ops_compose_profiles_mandatory.md) — все 18 сервисов под profiles:, COMPOSE_PROFILES не задан → голый `up`/`logs` не работает
