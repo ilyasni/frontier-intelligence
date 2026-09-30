@@ -42,7 +42,7 @@ gpt2giga-proxy и admin (`gigachat_balance.py`) обменивали долго�
 
 - Корень положен в `config/certs/`, отпечаток сверен. Образы для отката: `frontier-intelligence-gpt2giga-proxy:pre-tls-20260930`, `frontier-intelligence-admin:pre-tls-20260930`. Бэкапы: `.env.bak-pre-tls-20260930` (600, gitignored), `docker-compose.yml.bak-pre-tls-20260930` (untracked).
 - Прокси: локальный образ (`:tls-20260930`, 5 env) через `docker save | docker load`, `up -d --no-build --no-deps --force-recreate`. Смоук: настоящий эмбеддинг EmbeddingsGigaR — длина 2560; `/v1/models` 200; в логе `verify_ssl_certs True`, `ca_bundle_file` задан, ошибок нет.
-- admin: `scripts/server-build-stack.sh admin`, затем `docker compose up -d --no-build --no-deps --force-recreate admin` с профилями из `compose-profiles.sh`. **`scripts/server-recreate-admin.sh` сломан:** поднимает только профиль `core`, а admin зависит от `xray` → «no such service: xray», контейнер не пересоздаётся. Смоук: `fetch_gigachat_balance()` → status ok через проверенный TLS.
+- admin: `scripts/server-build-stack.sh admin`, затем `docker compose up -d --no-build --no-deps --force-recreate admin` с профилями из `compose-profiles.sh`. **`scripts/server-recreate-admin.sh` сломан:** поднимает только профиль `core`, а admin зависит от `xray` → «no such service: xray», контейнер не пересоздаётся. *Исправлено в `01d007d`: скрипт берёт профили из `compose-profiles.sh`.* Смоук: `fetch_gigachat_balance()` → status ok через проверенный TLS.
 - `.env`: `GIGACHAT_VERIFY_SSL_CERTS=True`.
 
 План, по которому шли:
