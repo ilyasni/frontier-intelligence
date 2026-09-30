@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", choices=sorted(PROFILES), default="polza")
     parser.add_argument("--model", help="переопределить модель профиля")
     parser.add_argument("--broker", default=DEFAULT_BROKER)
-    parser.add_argument("--max-tokens", type=int, default=8000, help="включая reasoning-токены модели")
+    parser.add_argument("--max-tokens", type=int, default=16000, help="включая reasoning-токены модели")
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--date", default=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"))
     parser.add_argument("--out", type=pathlib.Path, help="куда писать дайджест; без флага — stdout")
@@ -145,16 +145,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     started = time.monotonic()
-    try:
-        response = call_broker(args.broker, path, model, messages, args.max_tokens, args.timeout)
-    except urllib.error.HTTPError as exc:
-        print(f"брокер ответил HTTP {exc.code}: {exc.read()[:300]!r}", file=sys.stderr)
-        return 2
-    except (urllib.error.URLError, TimeoutError) as exc:
-        print(f"брокер недоступен: {exc}", file=sys.stderr)
-        return 2
+    max_tokens = args.max_tokens
+    for attempt in (1, 2):
+        try:
+            response = call_broker(args.broker, path, model, messages, max_tokens, args.timeout)
+        except urllib.error.HTTPError as exc:
+            print(f"брокер ответил HTTP {exc.code}: {exc.read()[:300]!r}", file=sys.stderr)
+            return 2
+        except (urllib.error.URLError, TimeoutError) as exc:
+            print(f"брокер недоступен: {exc}", file=sys.stderr)
+            return 2
+        content, stats = extract(response)
+        if stats["finish_reason"] != "length" or attempt == 2:
+            break
+        # GLM у polza считает reasoning в max_tokens: с индексом памяти в промпте цепочка
+        # рассуждения съедает ~8k и ответ обрезается. Один повтор с удвоенным лимитом.
+        print(f"ответ обрезан (reasoning {stats['reasoning_tokens']}), повтор с max_tokens={max_tokens * 2}",
+              file=sys.stderr)
+        max_tokens *= 2
     elapsed = time.monotonic() - started
-    content, stats = extract(response)
     if not content:
         print(f"пустой ответ модели: {stats}", file=sys.stderr)
         return 3
