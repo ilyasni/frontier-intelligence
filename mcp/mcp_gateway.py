@@ -9,6 +9,9 @@ sys.path.insert(0, "/app")
 
 import os
 
+import functools
+import logging
+
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -122,6 +125,62 @@ def _tool_name(response: httpx.Response) -> str:
     return tail[1].split("?", 1)[0] if len(tail) == 2 else "unknown"
 
 
+log = logging.getLogger(__name__)
+
+
+def _transport_outcome(exc: httpx.TransportError) -> str:
+    """Метка outcome для счётчика: таймаут и обрыв — разные поломки."""
+    return "timeout" if isinstance(exc, httpx.TimeoutException) else "transport_error"
+
+
+def _guard(fn):
+    """Не дать транспортному отказу превратиться в ПУСТОЕ сообщение об ошибке.
+
+    `_finish` стоит ПОСЛЕ `client.post`, поэтому до него доходят только ответы:
+    если REST не ответил вовсе, счётчик не увеличивается и в лог не пишется
+    ничего — отказ невидим и для Prometheus, и для читателя логов.
+
+    Хуже другое: httpx поднимает таймауты с пустым `args`, то есть `str(exc) == ""`.
+    FastMCP отдаёт клиенту `f"Error executing tool {name}: {e}"`, и автор видит
+    строку, оборванную на двоеточии, — без единого признака, что это был таймаут,
+    а не падение инструмента. Ровно так 23.08.2026 выглядел отказ
+    `get_pipeline_stats`, и по сообщению нельзя было отличить его от краха.
+
+    `HTTPStatusError` сюда не попадает: он не наследник `TransportError`,
+    поэтому обогащённые сообщения из `_raise_for_status_with_detail` проходят
+    насквозь нетронутыми.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except httpx.TransportError as exc:
+            tool = fn.__name__
+            outcome = _transport_outcome(exc)
+            TOOL_CALLS.labels(tool=tool, outcome=outcome).inc()
+            log.exception("tool=%s transport failure outcome=%s", tool, outcome)
+            # str(exc) намеренно не подставляем: у таймаутов httpx он пустой.
+            # Имя инструмента не дублируем: FastMCP уже ставит его в префикс
+            # "Error executing tool {name}: ".
+            raise RuntimeError(
+                f"REST на {REST_BASE} не ответил "
+                f"({type(exc).__name__}, outcome={outcome}); "
+                f"у httpx текст такого исключения пуст, поэтому сообщение собрано здесь."
+            ) from exc
+
+    return wrapper
+
+
+def _guarded_tool(**kwargs):
+    """`mcp.tool`, но с `_guard` под ним. Регистрация в FastMCP не меняется."""
+
+    def deco(fn):
+        return mcp.tool(**kwargs)(_guard(fn))
+
+    return deco
+
+
 def _finish(response: httpx.Response) -> dict:
     """Общий хвост всех обёрток: счётчик, латентность, разбор отказа, тело."""
     tool = _tool_name(response)
@@ -155,7 +214,7 @@ async def metrics(_request: Request) -> Response:
     return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Search frontier intelligence documents using hybrid vector search. "
         "Returns relevant posts and optionally synthesizes insights via GigaChat."
@@ -195,7 +254,7 @@ async def search_frontier(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Balanced analytical search with growth signals, counter-signals, RU verification, "
         "competitor evidence, and known blind spots."
@@ -228,7 +287,7 @@ async def search_balanced(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Semantic search over stable trend clusters mirrored to Qdrant."
 )
 async def search_trend_clusters(
@@ -254,7 +313,7 @@ async def search_trend_clusters(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Search stored GigaChat Vision labels, scenes, and OCR enrichments."
 )
 async def search_by_vision(
@@ -276,7 +335,7 @@ async def search_by_vision(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Read a workspace concept graph or concept-centered subgraph from Neo4j."
 )
 async def get_concept_graph(
@@ -298,7 +357,7 @@ async def get_concept_graph(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Compose a multi-workspace frontier brief from overview, trend, "
         "weak/emerging, and missing signals."
@@ -329,7 +388,7 @@ async def get_frontier_brief(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Queue a URL for crawl4ai ingestion into the frontier pipeline. "
         "Requires an existing post_id in PostgreSQL."
@@ -349,7 +408,7 @@ async def ingest_url(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="List workspaces with categories, activity state, and cross-workspace bridges."
 )
 async def list_workspaces(
@@ -363,7 +422,7 @@ async def list_workspaces(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="List source health with source_score, authority, content mode, and last run status."
 )
 async def list_sources_health(
@@ -378,7 +437,7 @@ async def list_sources_health(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get ingestion/enrichment pipeline status counts and recent posts."
 )
 async def get_pipeline_stats(
@@ -393,7 +452,7 @@ async def get_pipeline_stats(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get a compact workspace overview with summary counts, top sources, recent posts, and clusters."
 )
 async def get_workspace_overview(
@@ -415,7 +474,7 @@ async def get_workspace_overview(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="List semantic and/or trend clusters for a workspace."
 )
 async def list_clusters(
@@ -439,7 +498,7 @@ async def list_clusters(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get detailed source health, recent runs, and recent posts for a single source."
 )
 async def get_source_details(
@@ -468,7 +527,7 @@ async def get_source_details(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="List weak, emerging, or fading signals for a workspace."
 )
 async def list_emerging_signals(
@@ -484,7 +543,7 @@ async def list_emerging_signals(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="List under-covered topics detected by SearXNG gap analysis."
 )
 async def list_missing_signals(
@@ -499,7 +558,7 @@ async def list_missing_signals(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get full cluster details with scoring and explainability breakdown."
 )
 async def get_cluster_details(
@@ -522,7 +581,7 @@ async def get_cluster_details(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get a single missing-signal record with evidence URLs and opportunity text."
 )
 async def get_missing_signal_details(
@@ -544,7 +603,7 @@ async def get_missing_signal_details(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get metadata and representative evidence for a semantic or trend cluster."
 )
 async def get_cluster_evidence(
@@ -573,7 +632,7 @@ async def get_cluster_evidence(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description="Get persisted signal timeline points, breakpoints, and temporal score breakdown."
 )
 async def get_signal_timeline(
@@ -589,7 +648,7 @@ async def get_signal_timeline(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Editorial loop: pull top signals for a workspace as inbox cards (one topic line, "
         "one number traceable to a DB column, empty question slot). Returns batch_id, cards "
@@ -619,7 +678,7 @@ async def export_inbox_cards(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Editorial loop: record which card of a weekly batch the author picked. One row per "
         "card, exactly one chosen per batch_id, the rest passed carrying the shared reason. "
@@ -660,7 +719,7 @@ async def record_card_feedback(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "Editorial loop: accumulated card feedback. Title and card number come from the stored "
         "snapshot, so rows survive the signal tables being rebuilt or wiped. Each row carries "
@@ -706,7 +765,7 @@ async def list_card_feedback(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI: concept-graph health — orphan ratio, duplicate clusters, density, plus the "
         "duplicate groups themselves for audit. Read-only; merging is a separate operator job."
@@ -721,7 +780,7 @@ async def get_graph_health(workspace: str, duplicates_limit: int = 25) -> dict:
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI loop D+: semantic concept-merge proposals awaiting a human verdict "
         "(acronym vs expansion and similar). Defaults to pending."
@@ -740,7 +799,7 @@ async def list_entity_merge_proposals(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI loop D+: APPROVE a concept merge. This MUTATES the Neo4j graph — the two "
         "concepts are merged into canonical + alias and cannot be split back automatically."
@@ -755,7 +814,7 @@ async def approve_entity_merge(proposal_id: str, reviewed_by: str = "operator") 
         return _finish(r)
 
 
-@mcp.tool(description="RSI loop D+: reject a concept-merge proposal. The graph is left untouched.")
+@_guarded_tool(description="RSI loop D+: reject a concept-merge proposal. The graph is left untouched.")
 async def reject_entity_merge(
     proposal_id: str,
     reviewed_by: str = "operator",
@@ -769,7 +828,7 @@ async def reject_entity_merge(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI: threshold-change proposals for the weak-signal detector, awaiting a human "
         "verdict. Defaults to pending."
@@ -788,7 +847,7 @@ async def list_threshold_proposals(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI loop B: weak candidates that a judge from a different model family considered "
         "novel — blind spots of the primary detector that were caught."
@@ -807,7 +866,7 @@ async def list_underrated_signals(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI loop C: sample of rejected posts for manual audit, ordered by score — the ones "
         "closest to the threshold are the likeliest mistakes."
@@ -826,7 +885,7 @@ async def list_relevance_audit_sample(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI loop C: record a human verdict on a rejected post. WRITES to relevance_decisions. "
         "verdict must be 'false_negative' (rejected in error) or 'correct_reject'."
@@ -851,7 +910,7 @@ async def mark_relevance_audit(
         return _finish(r)
 
 
-@mcp.tool(
+@_guarded_tool(
     description=(
         "RSI: APPROVE a threshold change. This WRITES the new value into "
         "workspaces.extra->cluster_analysis and changes detector behaviour from the next run."
@@ -866,7 +925,7 @@ async def approve_threshold_change(proposal_id: str, reviewed_by: str = "operato
         return _finish(r)
 
 
-@mcp.tool(description="RSI: reject a threshold-change proposal. Thresholds are left untouched.")
+@_guarded_tool(description="RSI: reject a threshold-change proposal. Thresholds are left untouched.")
 async def reject_threshold_change(
     proposal_id: str,
     reviewed_by: str = "operator",
