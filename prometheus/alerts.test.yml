@@ -457,3 +457,77 @@ tests:
             exp_annotations:
               summary: "Wormsoft fallback traffic is spiking"
               description: "Wormsoft provider fallbacks for worker/relevance (reason=guard_unavailable) increased by 150 in 15 minutes. Check Wormsoft availability, timeout profile, or model routing."
+
+  # FrontierClusterArtifactSplitRising — заведено 30.09.2026.
+  #
+  # Ряд живой недели disruption/semantic_clusters (21.09–30.09, по одному
+  # значению в сутки, groups 207–242). Разбор алертов 13, 14, 16, 17, 23, 24,
+  # 29 и 30.09 получал это правило, и ни разу за ним не стояла поломка: доля
+  # ходит между 0.004 и 0.058, то есть от 1 до 13 разъехавшихся групп из ~230.
+  # Прежняя база [3d] offset 1d — три точки; 29–30.09 в неё легли три самых
+  # низких дня недели (0.008, 0.004, 0.022), и возврат к обычному 0.034–0.044
+  # читался как рост ×2.7. Здесь правило обязано молчать.
+  - interval: 4m
+    name: "cluster split: суточный шум малого ряда молчит"
+    input_series:
+      - series: 'frontier_cluster_quality{metric="same_artifact_cluster_split_rate",workspace="disruption",job_kind="semantic_clusters"}'
+        values: '0.0181+0x359 0.0193+0x359 0.0575+0x359 0.0565+0x359 0.0304+0x359 0.0084+0x359 0.0041+0x359 0.0221+0x359 0.0437+0x359 0.034+0x359'
+      - series: 'frontier_cluster_quality{metric="same_artifact_groups",workspace="disruption",job_kind="semantic_clusters"}'
+        values: '221+0x359 207+0x359 226+0x359 230+0x359 230+0x359 239+0x359 242+0x359 226+0x359 229+0x359 235+0x359'
+    alert_rule_test:
+      - eval_time: 215h
+        alertname: FrontierClusterArtifactSplitRising
+        exp_alerts: []
+      - eval_time: 239h
+        alertname: FrontierClusterArtifactSplitRising
+        exp_alerts: []
+
+  # Та же правка не имеет права ослепить правило. Сдвиг на 168ч:
+  # 1) большой ряд (disruption/signal_analysis, ~1700 групп) 0.045 -> 0.07 —
+  #    ×1.56, прирост ~42 группы при сигме ~9: будит;
+  # 2) малый ряд (~230 групп) 0.03 -> 0.075 — ×2.5, прирост ~10 групп при
+  #    сигме ~2.6: будит, то есть малый воркспейс не выключен, ему просто нужен
+  #    сдвиг крупнее суточного шума;
+  # 3) ниже знаменателя (29 групп) — доля ×4, но выборка не проходит гейт >= 30.
+  - interval: 4m
+    name: "cluster split: настоящий сдвиг будит, мелкая выборка молчит"
+    input_series:
+      - series: 'frontier_cluster_quality{metric="same_artifact_cluster_split_rate",workspace="disruption",job_kind="signal_analysis"}'
+        values: '0.045+0x359 0.045+0x359 0.045+0x359 0.045+0x359 0.045+0x359 0.045+0x359 0.045+0x359 0.07+0x359 0.07+0x359 0.07+0x359'
+      - series: 'frontier_cluster_quality{metric="same_artifact_groups",workspace="disruption",job_kind="signal_analysis"}'
+        values: '1700+0x3599'
+      - series: 'frontier_cluster_quality{metric="same_artifact_cluster_split_rate",workspace="ai_research",job_kind="semantic_clusters"}'
+        values: '0.03+0x359 0.03+0x359 0.03+0x359 0.03+0x359 0.03+0x359 0.03+0x359 0.03+0x359 0.075+0x359 0.075+0x359 0.075+0x359'
+      - series: 'frontier_cluster_quality{metric="same_artifact_groups",workspace="ai_research",job_kind="semantic_clusters"}'
+        values: '230+0x3599'
+      - series: 'frontier_cluster_quality{metric="same_artifact_cluster_split_rate",workspace="design",job_kind="semantic_clusters"}'
+        values: '0.1+0x359 0.1+0x359 0.1+0x359 0.1+0x359 0.1+0x359 0.1+0x359 0.1+0x359 0.4+0x359 0.4+0x359 0.4+0x359'
+      - series: 'frontier_cluster_quality{metric="same_artifact_groups",workspace="design",job_kind="semantic_clusters"}'
+        values: '29+0x3599'
+    alert_rule_test:
+      - eval_time: 169h
+        alertname: FrontierClusterArtifactSplitRising
+        exp_alerts: []
+      - eval_time: 171h
+        alertname: FrontierClusterArtifactSplitRising
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: worker
+              notify: ntfy
+              metric: same_artifact_cluster_split_rate
+              workspace: disruption
+              job_kind: signal_analysis
+            exp_annotations:
+              summary: "Один материал стал чаще разъезжаться по кластерам у disruption"
+              description: "Доля одинаковых артефактов (общий канонический URL или один заголовок в пределах 72ч), попавших в разные семантические кластеры, выросла в полтора раза против собственной базовой линии за пять суток (джоб signal_analysis), и прирост числа таких групп превышает три сигмы пуассоновского шума. Два часа в правиле — предпусковой дебаунс, а не длительность роста. Смотри semantic_dedupe_similarity_threshold, semantic_dedupe_max_gap_hours и не сменилась ли модель эмбеддингов."
+          - exp_labels:
+              severity: warning
+              service: worker
+              notify: ntfy
+              metric: same_artifact_cluster_split_rate
+              workspace: ai_research
+              job_kind: semantic_clusters
+            exp_annotations:
+              summary: "Один материал стал чаще разъезжаться по кластерам у ai_research"
+              description: "Доля одинаковых артефактов (общий канонический URL или один заголовок в пределах 72ч), попавших в разные семантические кластеры, выросла в полтора раза против собственной базовой линии за пять суток (джоб semantic_clusters), и прирост числа таких групп превышает три сигмы пуассоновского шума. Два часа в правиле — предпусковой дебаунс, а не длительность роста. Смотри semantic_dedupe_similarity_threshold, semantic_dedupe_max_gap_hours и не сменилась ли модель эмбеддингов."

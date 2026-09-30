@@ -1494,14 +1494,49 @@ groups:
       # линией своего же джоба, а знаменатель берётся из того же джоба через
       # on(workspace, job_kind). После раската базовой линии нет ~1 сутки (offset 1d) —
       # это тишина, а не ошибка: серии без job_kind с новыми не сопоставятся.
+      #
+      # 30.09.2026: база [3d] -> [5d] и гейт прироста в штуках. Метрика пишется
+      # раз в сутки, поэтому [3d] — среднее ТРЁХ значений. У малого ряда
+      # disruption/semantic_clusters (~230 групп) доля за неделю ходила
+      # 0.004–0.058, то есть 1–13 разъехавшихся групп: это пуассоновский шум, и
+      # три низких дня подряд делали из обычного значения рост x2.7. Разбор
+      # алертов получал это правило 8 раз из 14 (13–30.09), поломки за ним не
+      # было ни разу. Гейт: прирост (доля − база) × groups обязан превысить три
+      # сигмы Пуассона от ожидаемого база × groups (clamp_min 1 — чтобы база 0
+      # не делала порог нулевым). Отказ 03.09 от «абсолютной дельты K=5» стоял на
+      # смешанной базе и на `* on(workspace)`; после 14.09 нет ни того, ни другого,
+      # а `ignoring(metric)` сопоставляет долю и знаменатель одного джоба.
+      # [5d] offset 1d = 6 суток при retention 200ч. После раската база неполная
+      # ~6 суток. Входы, на которых правило молчит и будит, — alerts.test.yml.
       - alert: FrontierClusterArtifactSplitRising
         expr: >
-          frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}
-          > 1.5 * avg_over_time(
-              frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}[3d] offset 1d
-            )
+          (
+            frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}
+            > 1.5 * avg_over_time(
+                frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}[5d] offset 1d
+              )
+          )
           and on(workspace, job_kind)
           frontier_cluster_quality{metric="same_artifact_groups"} >= 30
+          and on(workspace, job_kind)
+          (
+            (
+              frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}
+              - avg_over_time(
+                  frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}[5d] offset 1d
+                )
+            )
+            * ignoring(metric)
+            frontier_cluster_quality{metric="same_artifact_groups"}
+            >= 3 * sqrt(clamp_min(
+                avg_over_time(
+                  frontier_cluster_quality{metric="same_artifact_cluster_split_rate"}[5d] offset 1d
+                )
+                * ignoring(metric)
+                frontier_cluster_quality{metric="same_artifact_groups"},
+                1
+              ))
+          )
         # Дебаунса хватает короткого: метрика меняется только в момент прогона и
         # держится до следующего, дребезжать между скрейпами ей нечем.
         for: 2h
@@ -1511,7 +1546,7 @@ groups:
           notify: ntfy
         annotations:
           summary: "Один материал стал чаще разъезжаться по кластерам у {{ $labels.workspace }}"
-          description: "Доля одинаковых артефактов (общий канонический URL или один заголовок в пределах 72ч), попавших в разные семантические кластеры, выросла в полтора раза против собственной базовой линии за трое суток (джоб {{ $labels.job_kind }}). Два часа в правиле — предпусковой дебаунс, а не длительность роста. Базовая линия считается внутри одного джоба (метка job_kind, с 14.09.2026), смена публикатора срабатывания больше не даёт. Смотри semantic_dedupe_similarity_threshold, semantic_dedupe_max_gap_hours и не сменилась ли модель эмбеддингов."
+          description: "Доля одинаковых артефактов (общий канонический URL или один заголовок в пределах 72ч), попавших в разные семантические кластеры, выросла в полтора раза против собственной базовой линии за пять суток (джоб {{ $labels.job_kind }}), и прирост числа таких групп превышает три сигмы пуассоновского шума. Два часа в правиле — предпусковой дебаунс, а не длительность роста. Смотри semantic_dedupe_similarity_threshold, semantic_dedupe_max_gap_hours и не сменилась ли модель эмбеддингов."
 
   # Пропавшая дата публикации. Класс молчаливой потери данных: пост, у которого
   # не разобралась `published_at`, сохраняется, считается принятым (source_runs
