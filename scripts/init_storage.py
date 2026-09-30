@@ -264,6 +264,11 @@ async def init_neo4j(settings):
         # backing-индекс, отдельный CREATE INDEX не нужен.
         "CREATE CONSTRAINT concept_norm_workspace IF NOT EXISTS FOR (c:Concept) REQUIRE (c.norm, c.workspace_id) IS UNIQUE",
         "CREATE INDEX document_workspace IF NOT EXISTS FOR (d:Document) ON (d.workspace_id)",
+        # Индекс по свойству ОТНОШЕНИЯ (Neo4j 5). Без него get_concept_graph без
+        # concept сортирует 6,7 млн связей воркспейса глобально — 27,6 с при
+        # бюджете шлюза 30 с. С ним — 3 мс. Работает только в паре с предикатом
+        # `WHERE r.count > 0` в самом запросе (см. neo4j_client.get_concept_graph).
+        "CREATE INDEX rel_related_to_count IF NOT EXISTS FOR ()-[r:RELATED_TO]-() ON (r.count)",
     ]
 
     async with driver.session() as session:

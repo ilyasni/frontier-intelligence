@@ -11,6 +11,14 @@ services:
   postgres:
     image: postgres:16-alpine
     profiles: [core]
+    # Docker по умолчанию даёт контейнеру /dev/shm 64 МБ. Postgres держит там
+    # разделяемую хеш-таблицу Parallel Hash Join. Полнотабличный агрегат по
+    # posts+indexing_status (~296k строк, 2 параллельных воркера, work_mem 4MB)
+    # запрашивает сегмент на 8 МБ, и под конкурентной нагрузкой 64 МБ кончаются:
+    # запрос падает с asyncpg DiskFullError «No space left on device» —
+    # при 132 ГБ свободных на диске. Симптом: get_pipeline_stats без workspace
+    # отдаёт HTTP 500, а с workspace (выборка меньше) проходит. 23.08.2026.
+    shm_size: 1gb
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-frontier}
       POSTGRES_USER: ${POSTGRES_USER:-frontier}

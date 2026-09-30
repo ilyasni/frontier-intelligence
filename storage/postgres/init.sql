@@ -87,6 +87,15 @@ CREATE INDEX IF NOT EXISTS idx_posts_published ON posts(published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category) WHERE category IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_posts_grouped ON posts(grouped_id) WHERE grouped_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_posts_semantic_cluster ON posts(semantic_cluster_id) WHERE semantic_cluster_id IS NOT NULL;
+-- created_at, а не published_at: get_pipeline_stats берёт последние посты по
+-- created_at, и idx_posts_published (published_at) для этого не подходит — колонка
+-- другая, хотя имя похожее. Без совпадающего индекса ORDER BY created_at DESC LIMIT 20
+-- не может остановиться рано, и двойной REGEXP_REPLACE поля preview считается на всех
+-- 296k строк ради 20: 65-108 с против 10 мс. 23.08.2026.
+CREATE INDEX IF NOT EXISTS idx_posts_ws_created ON posts(workspace_id, created_at DESC);
+-- Отдельный индекс для вызова без workspace: у составного ведущая колонка не связана,
+-- поэтому порядка он там не даёт.
+CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS indexing_status (
     post_id TEXT PRIMARY KEY REFERENCES posts(id),
