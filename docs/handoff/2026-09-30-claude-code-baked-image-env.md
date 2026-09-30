@@ -2,7 +2,7 @@
 
 base_sha: c1fb9bf
 written_by: claude-code
-state: deployed 2026-09-30 (одобрено владельцем) · старые загрязнённые теги НЕ удалены (ждут владельца)
+state: deployed 2026-09-30 (одобрено владельцем) · загрязнённые образы удалены с хоста
 
 ## Понимание задачи
 
@@ -47,13 +47,17 @@ admin/mcp/worker; overlay-сборки шли поверх прежних обр
 - `py -3.12 -m pytest -q tests/test_check_image_env.py tests/test_gpt2giga_run_proxy.py` — passed.
 - `python3 scripts/check_image_env.py frontier-intelligence-*:latest frontier/python-base:3.11-slim` — все ok.
 
+## Удаление загрязнённых образов (2026-09-30, по просьбе владельца)
+
+- 31 тег (`pre-*`, `overlay-base-*`, `predeploy-*`, `:pre-cleanenv-20260930`, `frontier/python-base:tainted-20260930`) и 1478 грязных образов без тегов (кэш classic-сборщика) — `docker rmi` без `-f`.
+- 52 грязных предка держались за очищенные `:latest`: `docker load` привязал копии к ним как к Parent по префиксу слоёв. Убраны перезагрузкой: save → stop/rm 7 контейнеров → rmi → load → up; простой ~85 с (19:53:52–19:55:17 UTC). Parent у всех 7 пуст.
+- Итог: на хосте 33 образа, грязный по эвристике один — `searxng/searxng:latest` (официальный образ, 18 собственных переменных, секретов нет; ложное срабатывание порога). Сервисы работают, конвейер обрабатывает посты.
+- Откат на прежние образы больше невозможен — их нет (по решению владельца).
+
 ## Что дальше (владелец)
 
-1. Удалить загрязнённые теги, когда сервисы поработают на чистых образах: `pre-*`, `overlay-base-*`,
-   `predeploy-*`, `:pre-cleanenv-20260930`, `frontier/python-base:tainted-20260930`
-   (список: `python3 scripts/check_image_env.py $(docker image ls --format '{{.Repository}}:{{.Tag}}')`).
-2. Ротация — предложение в context/proposals/2026-09-30-frontier-baked-image-env.md.
-3. Следующая обычная сборка пойдёт на чистой базе 3.11.16: возможен дрейф непиннутых зависимостей.
+1. Ротация — предложение в context/proposals/2026-09-30-frontier-baked-image-env.md.
+2. Следующая обычная сборка пойдёт на чистой базе 3.11.16: возможен дрейф непиннутых зависимостей.
 
 ## Риски отката
 
