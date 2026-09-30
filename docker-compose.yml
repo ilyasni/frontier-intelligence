@@ -533,6 +533,20 @@ services:
       GIGACHAT_MODEL_PRO: ${GIGACHAT_MODEL_PRO:-GigaChat-2-Pro}
       GIGACHAT_MODEL_MAX: ${GIGACHAT_MODEL_MAX:-GigaChat-2-Max}
       GIGACHAT_MODEL_MCP_SYNTHESIS: ${GIGACHAT_MODEL_MCP_SYNTHESIS:-}
+      # До 2026-09-30 эти переменные mcp получал только из окружения, запечённого в образ
+      # (docker commit с .env): модели polza там были майские. Код синтеза их читает
+      # (worker/openrouter_text_client.py, worker/polza_text_client.py, shared/llm_routing.py).
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_REFERRER: ${OPENROUTER_REFERRER:-https://frontier-intelligence.local}
+      OPENROUTER_TEXT_MODEL: ${OPENROUTER_TEXT_MODEL:-openrouter/free}
+      POLZA_API_KEY: ${POLZA_API_KEY:-}
+      POLZA_BASE_URL: ${POLZA_BASE_URL:-https://polza.ai/api/v1}
+      POLZA_TEXT_MODEL: ${POLZA_TEXT_MODEL:-deepseek/deepseek-v3.2}
+      POLZA_SYNTHESIS_MODEL: ${POLZA_SYNTHESIS_MODEL:-deepseek/deepseek-v3.2}
+      GIGACHAT_MODEL_RELEVANCE: ${GIGACHAT_MODEL_RELEVANCE:-}
+      GIGACHAT_MODEL_CONCEPTS: ${GIGACHAT_MODEL_CONCEPTS:-}
+      GIGACHAT_MODEL_VALENCE: ${GIGACHAT_MODEL_VALENCE:-}
       GIGACHAT_SESSION_CACHE_ENABLED: ${GIGACHAT_SESSION_CACHE_ENABLED:-true}
       GIGACHAT_ESCALATION_ENABLED: ${GIGACHAT_ESCALATION_ENABLED:-true}
       GIGACHAT_TOKEN_BUDGET_EMBED: ${GIGACHAT_TOKEN_BUDGET_EMBED:-1200}

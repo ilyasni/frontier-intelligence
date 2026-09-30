@@ -76,6 +76,12 @@ for service in "${SERVICES[@]}"; do
     echo "overlay rebuild requires an existing local image: $image_name" >&2
     exit 1
   fi
+  # Overlay строится FROM прежнего образа и наследует его Config.Env. Поверх образа с запечённым
+  # окружением (секреты из .env, 2026-09-30) не строим — только полная сборка на чистой базе.
+  if ! python3 scripts/check_image_env.py "$image_name"; then
+    echo "overlay rebuild refused: $image_name carries baked environment" >&2
+    exit 1
+  fi
 
   backup_tag="${image_name%:latest}:overlay-base-${timestamp}"
   docker tag "$image_name" "$backup_tag"

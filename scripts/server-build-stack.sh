@@ -17,7 +17,9 @@ export COMPOSE_DOCKER_CLI_BUILD=0
 export COMPOSE_PROFILES="${COMPOSE_PROFILES:-$FRONTIER_PROFILES_BUILD}"
 export FRONTIER_ENABLE_OVERLAY_FALLBACK="${FRONTIER_ENABLE_OVERLAY_FALLBACK:-1}"
 frontier_assert_profiles || exit 1
-eval "$(bash scripts/server-ensure-python-base-image.sh)"
+# Не `eval "$(...)"`: так ненулевой выход скрипта базы теряется и сборка шла бы без неё.
+base_env="$(bash scripts/server-ensure-python-base-image.sh)" || exit 1
+eval "$base_env"
 
 # mcp-gateway добавлен 04.08.2026. Его здесь не было, хотя у него отдельный
 # образ из mcp/Dockerfile.gateway и в нём тот же запечённый код shared/ и mcp/.
@@ -90,5 +92,15 @@ if ! standard_build; then
     exit 1
   fi
 fi
+
+# Ни один собранный образ не должен нести окружение: его даёт только compose (check_image_env.py).
+built_images=()
+for service in "${SERVICES[@]}"; do
+  built_images+=("frontier-intelligence-${service}:latest")
+done
+python3 scripts/check_image_env.py "${built_images[@]}" || {
+  echo "ОСТАНОВ: собранный образ несёт запечённое окружение — не выкатывать" >&2
+  exit 1
+}
 
 echo "OK build. Next step: docker compose -f docker-compose.yml up -d --force-recreate <services>"

@@ -1,22 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Базовый образ для сборок: frontier/python-base:3.11-slim — это ЧИСТЫЙ python:3.11-slim.
+# Раньше при недоступном Docker Hub база тегировалась из образа сервиса (admin/mcp/worker), и вместе
+# с ним наследовалось запечённое в Config.Env окружение из .env со всеми секретами (2026-09-30).
+# Теперь такой подмены нет: если чистого образа нет и pull не удался — сборка останавливается.
+
 SOURCE_IMAGE="${FRONTIER_PYTHON_BASE_SOURCE:-python:3.11-slim}"
 MIRROR_IMAGE="${FRONTIER_PYTHON_BASE_MIRROR:-frontier/python-base:3.11-slim}"
 MAX_ATTEMPTS="${BASE_IMAGE_PULL_RETRIES:-3}"
-SEED_IMAGES=(
-  ${FRONTIER_PYTHON_BASE_SEED_IMAGES:-frontier-intelligence-admin:latest frontier-intelligence-mcp:latest frontier-intelligence-worker:latest}
-)
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 image_exists() {
   docker image inspect "$1" >/dev/null 2>&1
-}
-
-tag_source_to_mirror() {
-  local source_image="$1"
-  local mirror_image="$2"
-
-  docker tag "$source_image" "$mirror_image"
 }
 
 pull_source_with_retry() {
@@ -38,35 +34,25 @@ pull_source_with_retry() {
   done
 }
 
-tag_first_seed_image() {
-  local mirror_image="$1"
-  local seed_image
+if ! image_exists "$MIRROR_IMAGE"; then
+  if ! image_exists "$SOURCE_IMAGE" && ! pull_source_with_retry "$SOURCE_IMAGE"; then
+    cat >&2 <<EOF
+ОСТАНОВ: нет чистого $SOURCE_IMAGE, а Docker Hub недоступен. Завезти с машины, где он есть:
+  docker pull $SOURCE_IMAGE && docker save $SOURCE_IMAGE | ssh frontier-intelligence docker load
+Образ сервиса как базу не использовать: он несёт запечённое окружение.
+EOF
+    exit 1
+  fi
+  echo "tagging python base mirror: $SOURCE_IMAGE -> $MIRROR_IMAGE" >&2
+  docker tag "$SOURCE_IMAGE" "$MIRROR_IMAGE"
+fi
 
-  for seed_image in "${SEED_IMAGES[@]}"; do
-    if image_exists "$seed_image"; then
-      echo "tagging local python base mirror from project image: $seed_image -> $mirror_image" >&2
-      docker tag "$seed_image" "$mirror_image"
-      return 0
-    fi
-  done
-
-  return 1
-}
-
-if image_exists "$MIRROR_IMAGE"; then
-  :
-elif image_exists "$SOURCE_IMAGE"; then
-  echo "tagging local python base mirror from cached image: $SOURCE_IMAGE -> $MIRROR_IMAGE" >&2
-  tag_source_to_mirror "$SOURCE_IMAGE" "$MIRROR_IMAGE"
-elif tag_first_seed_image "$MIRROR_IMAGE"; then
-  :
-elif pull_source_with_retry "$SOURCE_IMAGE"; then
-  echo "tagging local python base mirror from freshly pulled image: $SOURCE_IMAGE -> $MIRROR_IMAGE" >&2
-  tag_source_to_mirror "$SOURCE_IMAGE" "$MIRROR_IMAGE"
-else
-  echo "python base pull failed; falling back to direct source reference: $SOURCE_IMAGE" >&2
-  printf 'export PYTHON_BASE_IMAGE=%q\n' "$SOURCE_IMAGE"
-  exit 0
+if ! python3 "$HERE/check_image_env.py" "$MIRROR_IMAGE" >&2; then
+  cat >&2 <<EOF
+ОСТАНОВ: $MIRROR_IMAGE несёт запечённое окружение. Заменить чистым:
+  docker tag $SOURCE_IMAGE $MIRROR_IMAGE   # после docker load чистого $SOURCE_IMAGE
+EOF
+  exit 1
 fi
 
 printf 'export PYTHON_BASE_IMAGE=%q\n' "$MIRROR_IMAGE"
