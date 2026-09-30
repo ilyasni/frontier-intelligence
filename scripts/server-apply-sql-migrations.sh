@@ -7,7 +7,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-COMPOSE=(docker compose --profile core)
+# Профили — единое определение в compose-profiles.sh (инлайновые --profile разъезжались).
+. "$ROOT/scripts/compose-profiles.sh"
+frontier_assert_profiles || exit 1
+COMPOSE=(docker compose)
 
 if [ -f .env ]; then
   set -a
@@ -56,6 +59,7 @@ for f in "$ROOT/storage/postgres/migrations"/*.sql; do
 done
 
 echo "==> restart services"
-"${COMPOSE[@]}" restart worker ingest crawl4ai admin 2>/dev/null || true
+"${COMPOSE[@]}" restart worker ingest crawl4ai admin \
+  || echo "WARN: рестарт не удался — перезапусти worker ingest crawl4ai admin вручную"
 
 echo "OK"

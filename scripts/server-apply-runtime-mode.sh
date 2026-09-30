@@ -116,11 +116,12 @@ load_env_file "$OVERLAY_ENV"
 
 require_env POSTGRES_PASSWORD NEO4J_PASSWORD GIGACHAT_CREDENTIALS
 
-profiles=(--profile core --profile xray --profile worker --profile mcp --profile admin)
+# Профили — из compose-profiles.sh (после загрузки env: заданный там COMPOSE_PROFILES важнее).
+. ./scripts/compose-profiles.sh
+frontier_assert_profiles || exit 1
 services=(gpt2giga-proxy worker mcp admin)
 
 if [[ "$MODE" == "full-vision" ]]; then
-  profiles+=(--profile paddleocr)
   services+=(paddleocr)
 fi
 
@@ -135,8 +136,8 @@ echo "pro_route=${GIGACHAT_MODEL_PRO:-}"
 echo "max_route=${GIGACHAT_MODEL_MAX:-}"
 echo "escalation_enabled=${GIGACHAT_ESCALATION_ENABLED:-}"
 
-cmd=(docker compose "${profiles[@]}" up -d --force-recreate "${services[@]}")
-echo "${cmd[*]}"
+cmd=(docker compose up -d --force-recreate "${services[@]}")
+echo "COMPOSE_PROFILES=$COMPOSE_PROFILES ${cmd[*]}"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   exit 0

@@ -3,6 +3,9 @@
 set -euo pipefail
 
 cd /opt/frontier-intelligence
+# Профили — единое определение в compose-profiles.sh (инлайновые --profile разъезжались).
+. ./scripts/compose-profiles.sh
+frontier_assert_profiles || exit 1
 export DOCKER_BUILDKIT=0
 export COMPOSE_DOCKER_CLI_BUILD=0
 
@@ -13,11 +16,7 @@ fi
 
 for service in "${SERVICES[@]}"; do
   case "$service" in
-    worker)
-      profiles=(--profile core --profile worker)
-      ;;
-    mcp)
-      profiles=(--profile core --profile mcp)
+    worker|mcp)
       ;;
     *)
       echo "Unsupported service: $service" >&2
@@ -26,7 +25,7 @@ for service in "${SERVICES[@]}"; do
   esac
 
   echo "=== Prewarm fastembed for $service ==="
-  docker compose "${profiles[@]}" run --rm "$service" \
+  docker compose run --rm "$service" \
     python -c "from shared.qdrant_sparse import sparse_encode; import json; vec = sparse_encode('frontier intelligence warmup'); print(json.dumps({'ok': vec is not None, 'service': '$service'}))"
 done
 

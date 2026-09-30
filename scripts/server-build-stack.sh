@@ -57,15 +57,8 @@ export PIP_INDEX_URL
 
 standard_build() {
   bash scripts/server-prepare-base-images.sh "${SERVICES[@]}"
+  # Набор — COMPOSE_PROFILES (FRONTIER_PROFILES_BUILD) выше; инлайновые --profile его дублировали.
   docker compose -f docker-compose.yml \
-    --profile core \
-    --profile ingest \
-    --profile xray \
-    --profile worker \
-    --profile crawl \
-    --profile paddleocr \
-    --profile mcp \
-    --profile admin \
     build \
     --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}" \
     "${SERVICES[@]}"

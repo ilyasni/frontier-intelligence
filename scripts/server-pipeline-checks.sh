@@ -2,9 +2,12 @@
 # Проверки paddleocr + worker + admin (запуск с сервера: bash scripts/server-pipeline-checks.sh)
 set -euo pipefail
 cd /opt/frontier-intelligence
+# Профили — единое определение в compose-profiles.sh (инлайновые --profile разъезжались).
+. ./scripts/compose-profiles.sh
+frontier_assert_profiles || exit 1
 
 echo "=== docker compose up paddleocr (recreate) ==="
-docker compose --profile core --profile paddleocr up -d --force-recreate paddleocr
+docker compose up -d --force-recreate paddleocr
 
 echo "=== wait + paddleocr healthz (при LOCAL_OCR_PRELOAD=true — дольше, качает модели с BCE) ==="
 sleep 8
@@ -25,7 +28,7 @@ if [ "$ok" != 1 ]; then
 fi
 
 echo "=== docker compose up worker (recreate) ==="
-docker compose --profile core --profile worker up -d --force-recreate worker
+docker compose up -d --force-recreate worker
 
 echo "=== admin health ==="
 curl -sS --connect-timeout 10 http://127.0.0.1:8101/api/health && echo ""

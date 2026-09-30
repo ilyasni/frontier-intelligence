@@ -2,8 +2,10 @@
 set -euo pipefail
 
 cd /opt/frontier-intelligence
+# Профили — единое определение в compose-profiles.sh (инлайновые --profile разъезжались).
+. ./scripts/compose-profiles.sh
+frontier_assert_profiles || exit 1
 
 docker compose \
-  --profile core --profile worker --profile xray \
   exec -T worker \
   python scripts/qdrant_alias_cutover.py "$@"
