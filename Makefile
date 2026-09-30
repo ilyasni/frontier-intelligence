@@ -7,17 +7,20 @@ COMPOSE=docker compose
 # ALL_PROFILES без xray падал на `service "ingest" depends on undefined service "xray"`.
 # Ошибка возникает при разборе проекта, то есть `make up-all` не поднимал НИЧЕГО.
 PROFILES_FILE=scripts/compose-profiles.sh
-ALL_PROFILES=$(shell . ./$(PROFILES_FILE) >/dev/null 2>&1; echo $$FRONTIER_PROFILES_FULL)
-BUILD_PROFILES=$(shell . ./$(PROFILES_FILE) >/dev/null 2>&1; echo $$FRONTIER_PROFILES_BUILD)
+profile_set=$(shell . ./$(PROFILES_FILE) >/dev/null 2>&1; echo $$FRONTIER_PROFILES_$(1))
+ALL_PROFILES:=$(call profile_set,FULL)
+BUILD_PROFILES:=$(call profile_set,BUILD)
+CORE_PROFILES:=$(call profile_set,CORE)
+INGEST_PROFILES:=$(call profile_set,INGEST)
+WORKER_PROFILES:=$(call profile_set,WORKER)
+MCP_PROFILES:=$(call profile_set,MCP)
+ADMIN_PROFILES:=$(call profile_set,ADMIN)
+MONITOR_PROFILES:=$(call profile_set,MONITOR)
 
-# Точечные цели: worker, mcp и admin сами по себе depends_on: xray не объявляют,
-# но admin — объявляет, поэтому у него набор шире, чем core+admin.
-CORE_PROFILES=core
-INGEST_PROFILES=core,ingest,xray
-WORKER_PROFILES=core,worker
-MCP_PROFILES=core,mcp
-ADMIN_PROFILES=core,admin,xray
-MONITOR_PROFILES=monitor
+# Цели без своего набора (logs, ps, restart-%, logs-%, shell-%, init, healthz, stream-info)
+# получают полный: все сервисы объявлены с profiles:, и без набора `docker compose logs`
+# не видел ни одного (0 строк, проверено 2026-09-30). Заданный в окружении набор важнее.
+export COMPOSE_PROFILES ?= $(ALL_PROFILES)
 
 up-core:
 	COMPOSE_PROFILES=$(CORE_PROFILES) $(COMPOSE) up -d

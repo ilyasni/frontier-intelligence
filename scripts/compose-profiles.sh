@@ -33,8 +33,15 @@ FRONTIER_PROFILES_WORKER="core,worker"
 FRONTIER_PROFILES_MCP="core,mcp"
 FRONTIER_PROFILES_MONITOR="monitor"
 
+# Точечные цели Makefile (up-core, up-ingest, up-admin, init). ingest и admin объявляют
+# depends_on: xray, поэтому xray в их наборе обязателен.
+FRONTIER_PROFILES_CORE="core"
+FRONTIER_PROFILES_INGEST="core,ingest,xray"
+FRONTIER_PROFILES_ADMIN="core,admin,xray"
+
 export FRONTIER_PROFILES_FULL FRONTIER_PROFILES_BUILD \
-       FRONTIER_PROFILES_WORKER FRONTIER_PROFILES_MCP FRONTIER_PROFILES_MONITOR
+       FRONTIER_PROFILES_WORKER FRONTIER_PROFILES_MCP FRONTIER_PROFILES_MONITOR \
+       FRONTIER_PROFILES_CORE FRONTIER_PROFILES_INGEST FRONTIER_PROFILES_ADMIN
 
 # Уважаем уже заданное значение: вызывающий мог выбрать набор осознанно.
 export COMPOSE_PROFILES="${COMPOSE_PROFILES:-$FRONTIER_PROFILES_FULL}"

@@ -30,7 +30,15 @@ state: done · verified with docker compose --dry-run
   up worker, build ingest/mcp/paddleocr/worker — ok. `run`/`exec` dry-run не поддерживает: проверено, что
   сервисы разрешаются. `server-apply-runtime-mode.sh no-vision|full-vision --dry-run` — ok.
 
+## Makefile (тот же день, по просьбе владельца)
+
+- В `compose-profiles.sh` добавлены `FRONTIER_PROFILES_CORE`, `_INGEST` (core,ingest,xray), `_ADMIN` (core,admin,xray).
+- Все 8 наборов Makefile читаются из скрипта функцией `profile_set` (`:=`, один раз при разборе).
+- `export COMPOSE_PROFILES ?= $(ALL_PROFILES)`: цели без своего набора (logs, ps, restart-%, shell-%, init, healthz)
+  получают полный. **`make logs` был сломан:** без набора compose не видит ни одного сервиса — 0 строк;
+  теперь 18. Заданный в окружении `COMPOSE_PROFILES` сохраняется.
+- Проверено на сервере: `make check-profiles` — 8/8 OK; `make -n up-*`/`down` — верные наборы.
+
 ## Что дальше
 
-- `Makefile` держит свои наборы (`CORE_PROFILES`, `ALL_PROFILES`, …) — то же дублирование, не трогал.
 - Локальная копия `scripts/server-deploy-rebuild.sh` содержит CR (серверная — нет): при rsync-push проверить.
