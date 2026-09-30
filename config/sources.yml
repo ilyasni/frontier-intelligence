@@ -1556,6 +1556,21 @@ sources:
       expected_signal_types: [ai, data, trends]
       source_authority: 0.8
 
+  - id: ai_rss_langchain_blog
+    workspace_id: ai_trends
+    source_type: rss
+    name: LangChain Blog
+    url: https://www.langchain.com/blog/rss.xml
+    schedule_cron: "20 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: standard
+      expected_signal_types: [ai, agents, tooling]
+      source_authority: 0.7
+
   # ai_products_media
   - id: ai_products_rss_openai
     workspace_id: ai_products_media
@@ -2489,7 +2504,7 @@ sources:
     name: АТОМ
     tg_channel: "@atom_auto"
     schedule_cron: "7 * * * *"
-    is_enabled: false
+    is_enabled: true
     extra:
       rollout_batch: batch:auto_hmi
       quality_tier: primary
@@ -2508,7 +2523,7 @@ sources:
     name: Русский автомобиль
     tg_channel: "@rusautomobile2"
     schedule_cron: "23 * * * *"
-    is_enabled: false
+    is_enabled: true
     extra:
       rollout_batch: batch:auto_hmi
       quality_tier: exploratory
@@ -2527,7 +2542,7 @@ sources:
     name: Автовоз
     tg_channel: "@avto_voz"
     schedule_cron: "11 */2 * * *"
-    is_enabled: false
+    is_enabled: true
     extra:
       rollout_batch: batch:auto_hmi
       quality_tier: trusted
@@ -2546,7 +2561,7 @@ sources:
     name: Автотелеграм
     tg_channel: "@atelega"
     schedule_cron: "41 */2 * * *"
-    is_enabled: false
+    is_enabled: true
     extra:
       rollout_batch: batch:auto_hmi
       quality_tier: trusted
@@ -2565,7 +2580,7 @@ sources:
     name: МАШИНАТОРЫ
     tg_channel: "@mashinatory"
     schedule_cron: "53 */2 * * *"
-    is_enabled: false
+    is_enabled: true
     extra:
       rollout_batch: batch:auto_hmi
       quality_tier: standard
