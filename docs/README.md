@@ -1,28 +1,28 @@
 # Frontier Intelligence
 
-> **Переписан 2026-08-04 против работающего стека.** Аудит нашёл в прежней редакции
-> 35 расхождений — неверные схемы таблиц, мёртвые имена коллекций Qdrant, несуществующие
-> метки и связи Neo4j, выключенные xray-профили, несуществующие профили compose,
-> реактивный пайплайн без единой строки продюсера. Разделы про БД, Qdrant, Neo4j,
-> Current Runtime, Workspace, MCP Tools, Processing Pipeline, Admin UI, статус, архитектуру,
-> профили compose и структуру репозитория переписаны по коду и проверены на живом сервере.
->
-> Там, где прежний текст врал, стоит пометка-предупреждение — чтобы читатель, помнящий
-> старую версию, понимал, что изменилось. Метод и полный разбор:
-> [AUDIT-2026-08-04.md](./AUDIT-2026-08-04.md).
->
-> **Принцип, принятый при переписывании:** схемы БД, деревья каталогов и списки файлов
-> здесь больше не дублируются — только назначение плюс указание, где смотреть источник
-> правды и какой командой свериться. Копия расходится с оригиналом всегда, вопрос лишь
-> в сроке.
+Frontier Intelligence собирает публикации из Telegram, RSS и веб-источников и помогает проследить, как развивается тема. Через MCP можно найти материалы по теме, получить сводку и перейти к первоисточникам. Шесть тематических воркспейсов охватывают технологические сдвиги, AI-тренды, исследования, продукты и медиа, дизайн и автомобильные интерфейсы.
 
-## Recent Docs
+Ingest отправляет публикации в Redis Streams. Worker оценивает релевантность для конкретного воркспейса и извлекает понятия. PostgreSQL хранит публикации и результаты обработки, Qdrant поддерживает поиск по смыслу и словам, Neo4j связывает документы с упомянутыми понятиями.
+
+На сервере с настроенным окружением можно проверить конфигурацию Docker Compose, поднять стек и проверить базовые сервисы из корня репозитория:
+
+```bash
+make check-profiles
+make up-all
+make healthz
+```
+
+[Архитектура](#архитектура) · [MCP-инструменты](#mcp-tools) · [Профили Docker Compose](#docker-compose-профили)
+
+Подробное описание ниже основано на аудите от 4 августа 2026 года. Настройки эмбеддингов и цели алиасов Qdrant актуализированы по переключению от 14 ноября 2026 года.
+
+## Документация
 
 - **Аудит документации и стека 2026-08-04** — что чему не соответствовало, маршрут работ
   (заходы 0–5) и журнал принятых решений: [AUDIT-2026-08-04.md](./AUDIT-2026-08-04.md).
   Разделы этого файла про БД, Qdrant, Neo4j, xray, профили compose, MCP-инструменты,
   Trend Detection, Admin UI и структуру репозитория переписаны по коду в тот же день.
-- **Незаконченный функционал** — 52 пункта с доказательствами:
+- **Незаконченный функционал** — реестр задач с доказательствами:
   [TODO-UNFINISHED.md](./TODO-UNFINISHED.md).
 - **RSI — рекурсивное самоулучшение детектора** (Фаза 0 + контуры A/B/C/D/D+, связка B→A, человек-гейты, кроны, MCP-инструменты, метрики/алерты): [rsi.md](./rsi.md) (2026-06-26).
 - Rollout summary for the multi-connector production upgrade:
@@ -64,8 +64,8 @@
   пересборки. Значения `GIGACHAT_MODEL_*` из `.env` — только основа, поверх которой работает
   роутер; читать их как исчерпывающее описание продакшн-маршрутизации нельзя.
 - **GigaChat больше не обслуживает основную цепочку обогащения.** `relevance`, `concepts`,
-  `valence` ушли на wormsoft (фолбэки — polza и gigachat). За GigaChat остались эмбеддинги
-  (`EmbeddingsGigaR`, режим strict) и `mcp_synthesis`. Ходит он через `gpt2giga-proxy` на 8090.
+  `valence` ушли на wormsoft (фолбэки — polza и gigachat). GigaChat обслуживает `mcp_synthesis` через `gpt2giga-proxy` на порту 8090.
+  Эмбеддинги вычисляет Cloud.ru, модель `ai-sage/Giga-Embeddings-instruct-480M` (1024 измерения).
 - `GigaChat-2-Lite` не использовать в рантайме, пока он не появится в `GET /v1/models`
   на активном прокси.
 - `X-Session-ID` и `/tokens/count` — best-effort оптимизации. Если пара SDK/прокси их
@@ -228,7 +228,7 @@ LLM-роутер (wormsoft / polza / openrouter / GigaChat), хранит в в�
 | Core infra: postgres, redis, qdrant, neo4j, gpt2giga-proxy | Работает | Профиль `core`. Все 18 сервисов объявлены с `profiles:`, без `COMPOSE_PROFILES` голый `up` поднимает ноль |
 | Ingest: `telegram`, `rss`, `web`, `api` | Работает | Живых типов четыре. `email` объявлен в `CANONICAL_SOURCE_TYPES`, но источников этого типа в БД нет. `habr` — deprecated-алиас, а не тип |
 | Ingest: ротация Telegram-аккаунтов | Работает частично | Слотов два (`TG_API_ID_0/1`), авторизованная сессия одна — `sessions/account_0.session`. Переключаться при FloodWait фактически некуда |
-| Worker: relevance → concepts → valence → embeddings → Qdrant | Работает | Hybrid dense 2560d + BM25 sparse (fastembed). Коллекция одна на модель эмбеддингов, изоляция воркспейсов — payload-фильтром, не отдельными коллекциями |
+| Worker: relevance → concepts → valence → embeddings → Qdrant | Работает | Hybrid dense 1024d + BM25 sparse (fastembed). Коллекция одна на модель эмбеддингов, изоляция воркспейсов — payload-фильтром, не отдельными коллекциями |
 | Worker: Neo4j concept graph | Работает на запись | Инлайн-`MERGE` из enrichment; отдельного `graph_task` в `worker/tasks/` нет. Ни `DELETE`, ни `REMOVE` в `worker/integrations/neo4j_client.py` не встречается; единственная операция, убирающая узлы, — `apoc.refactor.mergeNodes` в `merge_duplicate_entities`, а она вызывается только при `apply=True`, тогда как плановое `run_graph_maintenance_job` идёт с `apply=False`. Дропнутый пост исчезает из Qdrant, но остаётся в графе |
 | Worker: vision (S3, GigaChat Vision, PaddleOCR) | Работает на телеграм-корпусе | `media_urls` заполняет только `telegram_source`; rss/web/api его не заполняют. Отдельного album assembler нет — альбомы схлопываются в ingest (`telegram_source`), строку `media_groups` заводит enrichment, vision её дозаполняет (`assembled`, `vision_summary_s3_key`) |
 | Semantic clusters | Кластеры есть во всех шести воркспейсах | Наполнение несопоставимое: от десятков тысяч в `disruption` до одного кластера в `auto_hmi`. Алгоритм — связные компоненты графа косинусной близости (`_connected_components`, DFS), не HDBSCAN |
@@ -324,7 +324,7 @@ docker compose exec -T postgres psql -U frontier -d frontier -c \
 │  │ relevance → concepts → valence — три отдельных LLM-вызова:         │  │
 │  │ совместный relevance_concepts есть в коде, но выключен             │  │
 │  │ (GIGACHAT_RC_JOINT_ENABLED=false)                                  │  │
-│  │ → embed (EmbeddingsGigaR, 2560d) → Qdrant upsert                   │  │
+│  │ → embed (Cloud.ru 480M, 1024d) → Qdrant upsert                   │  │
 │  │ → Neo4j upsert_concepts — инлайн, только запись                    │  │
 │  │ → posts.tags — производное от concepts (weight >= 3), не вызов     │  │
 │  │                                                                    │  │
@@ -373,7 +373,7 @@ docker compose exec -T postgres psql -U frontier -d frontier -c \
    ┌────┴──────────┬────────────────┬──────────────────┐
    ▼               ▼                ▼                  ▼
  Qdrant          Neo4j          PostgreSQL       S3 / Cloud.ru
- dense 2560d     Concept        23 таблицы       медиа-файлы
+ dense 1024d     Concept        23 таблицы       медиа-файлы
  + BM25 sparse   Document       posts, кластеры, + vision_summary
  одна коллекция  Workspace      enrichments,     (gzip)
  на модель,      MENTIONS       indexing_status
@@ -417,7 +417,7 @@ docker compose exec -T postgres psql -U frontier -d frontier -c \
 > в `worker/gigachat_client.py`, устаревшие `.cursor/rules/`);
 > обращения к моделям идут через `openai` SDK и собственный роутер
 > (`shared/llm_routing.py`, `shared/llm_control_plane.py`). GigaChat остался фолбэком
-> и обслуживает эмбеддинги и `mcp_synthesis`, основная цепочка обогащения — на wormsoft.
+> и обслуживает `mcp_synthesis`, основная цепочка обогащения — на wormsoft.
 
 > **HDBSCAN, community detection и album assembler не реализованы.** Кластеризация —
 > связные компоненты графа косинусной близости; в Neo4j нет ни Louvain/Leiden,
@@ -438,10 +438,10 @@ docker compose exec -T postgres psql -U frontier -d frontier -c \
 | Компонент | Образ / Библиотека | Роль |
 |---|---|---|
 | **LLM-роутинг** | `openai==1.54.4` + свой control plane | Маршрутизация по wormsoft / polza / openrouter / gigachat, таблица маршрутов в `admin_runtime_settings.llm_routing_v1` |
-| **gpt2giga-proxy** | локальная сборка, порт 8090 | GigaChat через OpenAI-совместимый интерфейс: эмбеддинги и `mcp_synthesis` |
+| **gpt2giga-proxy** | локальная сборка, порт 8090 | GigaChat через OpenAI-совместимый интерфейс: `mcp_synthesis` |
 | **Redis** | redis:7-alpine | Event bus (Streams), кэш эмбеддингов TTL 7д |
 | **PostgreSQL** | postgres:16-alpine | 23 таблицы: посты, обогащения, кластеры, контур управления |
-| **Qdrant** | qdrant/qdrant:v1.17.0 | Hybrid search: dense 2560 Cosine + sparse BM25, доступ через алиасы |
+| **Qdrant** | qdrant/qdrant:v1.17.0 | Hybrid search: dense 1024 Cosine + sparse BM25, доступ через алиасы |
 | **Neo4j** | neo4j:5.15-community | Граф ко-встречаемости концептов |
 | **S3 / Cloud.ru** | boto3, path-style | Медиафайлы, vision summaries gzip, ночные бэкапы |
 | **crawl4ai** | локальная сборка | Web-краулинг источников |
@@ -760,8 +760,8 @@ payload-фильтром по `workspace_id` в каждом запросе (`wo
 
 | Алиас | Указывает на | Векторы |
 |---|---|---|
-| `frontier_docs_active` | `frontier_docs__embeddingsgigar__dense_2560` | dense 2560 Cosine + sparse (BM25) |
-| `trend_clusters_active` | `trend_clusters__embeddingsgigar__dense_2560` | dense 2560 Cosine, sparse нет |
+| `frontier_docs_active` | `frontier_docs__ai_sage_giga_embeddings_instruct_480m__dense_1024` | dense 1024 Cosine + sparse (BM25) |
+| `trend_clusters_active` | `trend_clusters__ai_sage_giga_embeddings_instruct_480m__dense_1024` | dense 1024 Cosine, sparse нет |
 
 > **Осторожно: базовые коллекции живы, но мертвы.** `frontier_docs` и `trend_clusters`
 > остались после перехода на версионированные имена, не являются целями ни одного алиаса
@@ -1071,7 +1071,7 @@ docker exec frontier-intelligence-redis-1 redis-cli XINFO GROUPS stream:posts:pa
 > четырёх задач основной маршрут — `wormsoft/agent/medium`. Цепочки фолбэков разные:
 > у `relevance` и `relevance_concepts` это `polza` (`google/gemma-4-31b-it`) → `gigachat`
 > (`GigaChat-2`), у `concepts` и `valence` — сразу `gigachat` (`GigaChat-2`), без polza.
-> За GigaChat остались эмбеддинги (`EmbeddingsGigaR`) и `mcp_synthesis` (`GigaChat-2-Pro`).
+> На дату августовского аудита GigaChat обслуживал эмбеддинги (`EmbeddingsGigaR`) и `mcp_synthesis` (`GigaChat-2-Pro`).
 > Прежняя формулировка «Релевантность (GigaChat)» описывает контур до июльской
 > перекладки маршрутов. Смотреть живую таблицу целиком:
 >
@@ -1458,8 +1458,9 @@ GIGACHAT_SCOPE=GIGACHAT_API_PERS
 GIGACHAT_BASE_URL=https://gigachat.devices.sberbank.ru/api/v1
 # False — как в telegram-assistant при MITM; True — прод с доверенным CA в контейнере
 GIGACHAT_VERIFY_SSL_CERTS=False
-GIGACHAT_EMBEDDINGS_MODEL=EmbeddingsGigaR
-EMBED_DIM=2560
+EMBEDDINGS_PROVIDER=cloudru
+GIGACHAT_EMBEDDINGS_MODEL=ai-sage/Giga-Embeddings-instruct-480M
+EMBED_DIM=1024
 GIGACHAT_MODEL=GigaChat-2
 GIGACHAT_MODEL_PRO=GigaChat-2-Pro
 GIGACHAT_VISION_MODEL=GigaChat-2-Pro
@@ -1577,4 +1578,4 @@ docker compose up -d
 | crawl4ai pattern | Kept as `crawl4ai/` service |
 | Album assembler phases | Reference only; current ingest collapses albums into post/media events |
 | Grafana album dashboard | Reference only; current dashboard is `grafana/dashboards/frontier-runtime.json` |
-| EmbeddingsGigaR dim=2560 | Current env is `EMBED_DIM=2560` |
+| EmbeddingsGigaR dim=2560 | Cloud.ru 480M, `EMBED_DIM=1024` |
