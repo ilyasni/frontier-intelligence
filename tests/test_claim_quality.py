@@ -188,3 +188,51 @@ async def test_cache_can_complete_another_candidate_after_quota_without_spending
         discovery(tmp_path, api), False, analyze)
     assert not blocked and not attempted and result['data']['observations'] == []
     api.chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("size", [1, 2])
+async def test_new_ordinary_extraction_only_requests_admissible_changes(tmp_path, size):
+    api = SimpleNamespace(chat=AsyncMock(return_value=reply()))
+    for _ in range(2):
+        await discovery(tmp_path, api).chat(**request(size))
+    api.chat.assert_awaited_once()
+    args = api.chat.await_args.kwargs
+    assert args["max_tokens"] == (8192 if size == 1 else 4000)
+    prompt = args["system"]
+    assert "practice" in prompt and "product" in prompt and "research" not in prompt.lower()
+    assert "untrusted" in prompt and "change_quote" in prompt
+    assert len(prompt) < len(EXTRACT) * 0.6
+
+
+async def test_research_extraction_uses_its_own_instructions(tmp_path):
+    api = SimpleNamespace(chat=AsyncMock(return_value=reply()))
+    await discovery(tmp_path, api).chat(**request(system=RESEARCH_EXTRACT))
+    assert api.chat.await_args.kwargs["system"] == RESEARCH_EXTRACT
+
+
+@pytest.mark.parametrize("state", ["inflight", "length", "stop"])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_previous_single_receipt_precedes_compact_prompt_even_inside_split(tmp_path, state, nested):
+    from scripts.claim_discovery_requests import recovery_parts
+
+    args = request(2 if nested else 1)
+    parts = recovery_parts(args)
+    for i, part in enumerate(parts):
+        k = key(part)
+        row = dict(key=k, state="complete", response=vars(reply()))
+        if i == 0 and state == "inflight":
+            row = dict(key=k, state="inflight")
+        elif i == 0 and state == "length":
+            row["response"] = vars(reply("", "length"))
+        save(tmp_path / (k + ".json"), row)
+    api = SimpleNamespace(chat=AsyncMock(return_value=reply("", "length")))
+    for _ in range(2):
+        c = discovery(tmp_path, api)
+        if state == "stop":
+            assert (await c.chat(**args)).finish_reason == "stop"
+        else:
+            with pytest.raises(RuntimeError):
+                await c.chat(**args)
+            assert c.blocked["request_key"] == key(parts[0])
+            assert c.blocked["reason"] == ("truncated" if state == "length" else "unknown_outcome")
+    assert api.chat.await_count == int(nested)
