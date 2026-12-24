@@ -215,7 +215,7 @@ def test_extraction_is_not_vacuous() -> None:
 # ── Главный инвариант: у каждой метрики правила есть производитель ───────────
 
 
-def test_every_alert_metric_has_a_producer() -> None:
+def test_every_alert_metric_has_a_producer(tmp_path: Path) -> None:
     """
     Имя в `expr` ничем не связано с тем, кто метрику публикует, — поэтому связь
     проверяется здесь.
@@ -225,7 +225,15 @@ def test_every_alert_metric_has_a_producer() -> None:
     под метрику, которую только собирались добавить. Во всех трёх случаях алерт
     выглядит рабочим и не может сработать никогда.
     """
-    producers = _declared_in_exporter() | _emitted_by_shell_exporters() | set(EXTERNAL_METRICS)
+    from scripts.export_claim_metrics import export
+
+    latest = tmp_path / "latest.json"
+    latest.write_text('{"metrics_run_id":"test","apply":true,"deferred":2,'
+                      '"blocked_requests":1,"blocked_candidates":2,"errors":0}')
+    assert export(latest, tmp_path, "test")
+    emitted = (tmp_path / "frontier_claim_discovery.prom").read_text()
+    claim_metrics = set(re.findall(r"^(frontier_[a-z0-9_]+)[ {]", emitted, re.MULTILINE))
+    producers = _declared_in_exporter() | _emitted_by_shell_exporters() | claim_metrics | set(EXTERNAL_METRICS)
     problems: list[str] = []
     for rule in _rules():
         expr = str(rule.get("expr") or "")
