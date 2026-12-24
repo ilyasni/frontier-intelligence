@@ -415,12 +415,25 @@ groups:
           summary: "Wormsoft relevance gray-zone escalations are spiking"
           description: "Quality escalations from Wormsoft for {{ $labels.service }}/{{ $labels.task }} exceeded 30% with at least 30 events in 1 hour and persisted for 15 minutes. This usually means sustained gray-zone or ambiguous relevance cases and can materially raise Giga spend."
 
+      # Скользящая оценка нужна только установкам без метрик подписки.
+      # Если полученный баланс устарел, ждём новый снимок текущего окна.
       - alert: FrontierWormsoftCreditUtilizationHigh
         expr: |
           max(
-            frontier_wormsoft_credit_utilization_ratio
-            and on (service)
-            (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+            (
+              frontier_wormsoft_account_utilization_ratio
+              and (frontier_wormsoft_account_observed_timestamp_seconds <= time())
+              and (time() - frontier_wormsoft_account_observed_timestamp_seconds < 300)
+              and (
+                (frontier_wormsoft_account_reset_timestamp_seconds == 0)
+                or (frontier_wormsoft_account_reset_timestamp_seconds > time())
+              )
+            )
+            or (
+              frontier_wormsoft_credit_utilization_ratio
+              and (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+              unless on () frontier_wormsoft_account_observed_timestamp_seconds
+            )
           )
           >=
           max(
@@ -430,9 +443,20 @@ groups:
           )
           and
           max(
-            frontier_wormsoft_credit_utilization_ratio
-            and on (service)
-            (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+            (
+              frontier_wormsoft_account_utilization_ratio
+              and (frontier_wormsoft_account_observed_timestamp_seconds <= time())
+              and (time() - frontier_wormsoft_account_observed_timestamp_seconds < 300)
+              and (
+                (frontier_wormsoft_account_reset_timestamp_seconds == 0)
+                or (frontier_wormsoft_account_reset_timestamp_seconds > time())
+              )
+            )
+            or (
+              frontier_wormsoft_credit_utilization_ratio
+              and (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+              unless on () frontier_wormsoft_account_observed_timestamp_seconds
+            )
           )
           <
           max(
@@ -452,9 +476,20 @@ groups:
       - alert: FrontierWormsoftCreditUtilizationCritical
         expr: |
           max(
-            frontier_wormsoft_credit_utilization_ratio
-            and on (service)
-            (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+            (
+              frontier_wormsoft_account_utilization_ratio
+              and (frontier_wormsoft_account_observed_timestamp_seconds <= time())
+              and (time() - frontier_wormsoft_account_observed_timestamp_seconds < 300)
+              and (
+                (frontier_wormsoft_account_reset_timestamp_seconds == 0)
+                or (frontier_wormsoft_account_reset_timestamp_seconds > time())
+              )
+            )
+            or (
+              frontier_wormsoft_credit_utilization_ratio
+              and (time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds < 300)
+              unless on () frontier_wormsoft_account_observed_timestamp_seconds
+            )
           )
           >=
           max(
@@ -529,9 +564,15 @@ groups:
       - alert: FrontierWormsoftCreditWindowStale
         expr: |
           (
-            min(time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds) > 600
+            (
+              min(time() - frontier_wormsoft_account_observed_timestamp_seconds)
+              or min(time() - frontier_wormsoft_credit_window_refresh_timestamp_seconds)
+            ) > 600
             or on ()
-            absent(frontier_wormsoft_credit_window_refresh_timestamp_seconds)
+            (
+              absent(frontier_wormsoft_account_observed_timestamp_seconds)
+              and on () absent(frontier_wormsoft_credit_window_refresh_timestamp_seconds)
+            )
           )
           and on ()
           sum(increase(frontier_llm_requests_total{provider="wormsoft",status="ok"}[15m])) > 0

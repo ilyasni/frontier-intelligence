@@ -321,7 +321,13 @@ tests:
     name: "wormsoft account utilization warning is based on a fresh credit gauge"
     input_series:
       - series: 'frontier_wormsoft_credit_utilization_ratio{service="worker"}'
+        values: '0.10+0x60'
+      - series: 'frontier_wormsoft_account_utilization_ratio{service="worker"}'
         values: '0.85+0x60'
+      - series: 'frontier_wormsoft_account_observed_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_account_reset_timestamp_seconds{service="worker"}'
+        values: '14400+0x60'
       - series: 'frontier_wormsoft_credit_window_refresh_timestamp_seconds{service="worker"}'
         values: '0+60x60'
       - series: 'frontier_wormsoft_credit_soft_cap_ratio{service="worker"}'
@@ -347,7 +353,13 @@ tests:
     name: "wormsoft account utilization critical replaces warning above 95 percent"
     input_series:
       - series: 'frontier_wormsoft_credit_utilization_ratio{service="worker"}'
+        values: '0.10+0x60'
+      - series: 'frontier_wormsoft_account_utilization_ratio{service="worker"}'
         values: '0.96+0x60'
+      - series: 'frontier_wormsoft_account_observed_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_account_reset_timestamp_seconds{service="worker"}'
+        values: '14400+0x60'
       - series: 'frontier_wormsoft_credit_window_refresh_timestamp_seconds{service="worker"}'
         values: '0+60x60'
       - series: 'frontier_wormsoft_credit_soft_cap_ratio{service="worker"}'
@@ -392,6 +404,95 @@ tests:
       - eval_time: 20m
         alertname: FrontierWormsoftCreditUtilizationCritical
         exp_alerts: []
+
+  - interval: 1m
+    name: "wormsoft subscription reset wins over a fresh rolling estimate"
+    input_series:
+      - series: 'frontier_wormsoft_credit_utilization_ratio{service="worker"}'
+        values: '0.97+0x60'
+      - series: 'frontier_wormsoft_credit_window_refresh_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_account_utilization_ratio{service="worker"}'
+        values: '0.97+0x5 0.12+0x54'
+      - series: 'frontier_wormsoft_account_observed_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_account_reset_timestamp_seconds{service="worker"}'
+        values: '360+0x5 0 14760+0x53'
+      - series: 'frontier_wormsoft_credit_soft_cap_ratio{service="worker"}'
+        values: '0.8+0x60'
+      - series: 'frontier_wormsoft_credit_hard_cap_ratio{service="worker"}'
+        values: '0.95+0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontierWormsoftCreditUtilizationHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FrontierWormsoftCreditUtilizationCritical
+        exp_alerts: []
+
+  - interval: 1m
+    name: "wormsoft expired or stale subscription data cannot page from a rolling estimate"
+    input_series:
+      - series: 'frontier_wormsoft_credit_utilization_ratio{service="worker"}'
+        values: '0.98+0x60'
+      - series: 'frontier_wormsoft_credit_window_refresh_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_account_utilization_ratio{service="worker"}'
+        values: '0.97+0x60'
+      - series: 'frontier_wormsoft_account_observed_timestamp_seconds{service="worker"}'
+        values: '0+60x20 1200+0x40'
+      - series: 'frontier_wormsoft_account_reset_timestamp_seconds{service="worker"}'
+        values: '240+0x20 15000+0x40'
+      - series: 'frontier_wormsoft_credit_soft_cap_ratio{service="worker"}'
+        values: '0.8+0x60'
+      - series: 'frontier_wormsoft_credit_hard_cap_ratio{service="worker"}'
+        values: '0.95+0x60'
+      - series: 'frontier_llm_requests_total{service="worker",provider="wormsoft",status="ok"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontierWormsoftCreditUtilizationCritical
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: FrontierWormsoftCreditUtilizationCritical
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: FrontierWormsoftCreditWindowStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: worker
+              notify: ntfy
+            exp_annotations:
+              summary: "Wormsoft credit-window telemetry is stale"
+              description: "Successful Wormsoft traffic is present, but no service refreshed the account-wide credit-window gauge for more than 10 minutes. Check the credit accounting path before enabling enforcement."
+
+  - interval: 1m
+    name: "wormsoft legacy installation without account telemetry retains the credit estimate"
+    input_series:
+      - series: 'frontier_wormsoft_credit_utilization_ratio{service="worker"}'
+        values: '0.96+0x60'
+      - series: 'frontier_wormsoft_credit_window_refresh_timestamp_seconds{service="worker"}'
+        values: '0+60x60'
+      - series: 'frontier_wormsoft_credit_soft_cap_ratio{service="worker"}'
+        values: '0.8+0x60'
+      - series: 'frontier_wormsoft_credit_hard_cap_ratio{service="worker"}'
+        values: '0.95+0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontierWormsoftCreditUtilizationHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FrontierWormsoftCreditUtilizationCritical
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: worker
+              notify: ntfy
+            exp_annotations:
+              action: "Откройте лимиты Wormsoft в Frontier. Сверьте текущее окно, время сброса и задания, ушедшие на платный резерв."
+              summary: "Расход в текущем окне Wormsoft достиг установленного порога"
+              description: "Account-wide Wormsoft usage stayed above the configured hard threshold for 10 minutes (ratio=0.96). Expect local throttling or fallback unless the credit window resets soon."
 
   - interval: 1m
     name: "wormsoft traffic without a credit-window refresh alerts"
