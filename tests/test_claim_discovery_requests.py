@@ -105,3 +105,132 @@ async def test_unrelated_analysis_failure_remains_an_error(tmp_path):
     result, blocked, _ = await evaluate_candidate(tmp_path / 'evaluation.json', BINDING,
         DiscoveryClient(None, tmp_path, 'r'), True, broken)
     assert result['status'] == 'error' and not blocked
+
+
+def authorize(root):
+    original = path_for(root)
+    save(original, {'key': original.stem, 'state': 'inflight'})
+    once = root / 'retry_once' / original.name
+    once.parent.mkdir()
+    save(once, {'key': original.stem, 'state': 'authorized_once'})
+    save(root / 'evaluation.json', {'binding': BINDING, 'result': OLD_ERROR})
+    return original, once
+
+
+@pytest.mark.parametrize('outcome', ['stop', 'length', 'timeout'])
+async def test_one_authorized_attempt_across_candidates_and_restarts(tmp_path, outcome):
+    original, once = authorize(tmp_path)
+    before = original.read_bytes()
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[
+        asyncio.TimeoutError() if outcome == 'timeout' else response(outcome)]))
+    assert (await run(tmp_path, client, False))[1]['reason'] == 'batch_limit'
+    assert json.loads(once.read_text())['state'] == 'authorized_once'
+    for _ in range(2):
+        save(tmp_path / 'evaluation.json', {'binding': BINDING, 'result': OLD_ERROR})
+        result, blocked, _ = await run(tmp_path, client)
+        if outcome == 'stop':
+            assert result['status'] == 'insufficient'
+        else:
+            assert blocked['reason'] == ('truncated' if outcome == 'length' else 'unknown_outcome')
+    assert original.read_bytes() == before
+    client.chat.assert_awaited_once_with(**ARGS)
+
+
+async def test_approval_is_bound_to_original_key_and_inflight_state(tmp_path):
+    old, once = authorize(tmp_path)
+    client = SimpleNamespace(chat=AsyncMock())
+    save(once, {'state': 'authorized_once', 'key': 'different'})
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    with pytest.raises(ValueError, match='binding'):
+        await c.chat(**ARGS)
+    save(once, {'state': 'authorized_once', 'key': old.stem})
+    save(old, {'key': old.stem, 'state': 'complete', 'response': {'finish_reason': 'stop'}})
+    with pytest.raises(ValueError, match='binding'):
+        await c.chat(**ARGS)
+    client.chat.assert_not_awaited()
+
+
+async def test_authorized_attempt_waits_for_capacity_without_second_paid_send(tmp_path):
+    original, once = authorize(tmp_path)
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[CapacityWait('busy'), response()]))
+    assert (await run(tmp_path, client))[1]['reason'] == 'capacity'
+    assert json.loads(once.read_text())['state'] == 'capacity_deferred'
+    assert (await run(tmp_path, client))[0]['status'] == 'insufficient'
+    assert json.loads(once.read_text())['state'] == 'complete'
+    assert json.loads(original.read_text())['state'] == 'inflight'
+    assert client.chat.await_count == 2
+
+
+async def test_truncated_extraction_splits_once_and_checks_each_response(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': [{'id': x} for x in range(4)]})}
+    def batch(i):
+        return SimpleNamespace(content=json.dumps({'observations': [{'doc_id': i}]}), finish_reason='stop')
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[response('length'), batch(0), batch(2)]))
+    for _ in range(2):
+        c = DiscoveryClient(client, tmp_path, 'r')
+        c.available = True
+        out = await c.chat(**args)
+        assert json.loads(out.content)['observations'] == [{'doc_id': 0}, {'doc_id': 2}]
+    sizes = [len(json.loads(a.kwargs['user'])['documents']) for a in client.chat.await_args_list]
+    assert sizes == [4, 2, 2]
+
+
+async def test_no_partial_observations_when_second_half_is_truncated(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': [{'id': 1}, {'id': 2}]})}
+    ok = SimpleNamespace(content='{"observations":[]}', finish_reason='stop')
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[response('length'), ok, response('length')]))
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    with pytest.raises(RuntimeError, match='truncated'):
+        await c.chat(**args)
+    assert c.blocked['reason'] == 'truncated'
+    assert client.chat.await_count == 3
+
+
+async def test_cached_expansion_does_not_consume_recovery_for_later_stage(tmp_path):
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[
+        response('length'), response(), response('length'), response()]))
+    second = {**ARGS, 'system': 'verify', 'max_tokens': 5000}
+    old = RecordedClient(client, tmp_path, 'r')
+    for args in (ARGS, {**ARGS, 'max_tokens': 8000}, second):
+        await old.chat(**args)
+    for _ in range(2):
+        c = DiscoveryClient(client, tmp_path, 'r')
+        c.available = True
+        assert (await c.chat(**ARGS)).finish_reason == 'stop'
+        assert (await c.chat(**second)).finish_reason == 'stop'
+    assert [a.kwargs['max_tokens'] for a in client.chat.await_args_list] == [4000, 8000, 5000, 8192]
+
+
+async def test_uncertain_expanded_extraction_cannot_be_bypassed_by_split(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': [{'id': 1}, {'id': 2}]})}
+    client = SimpleNamespace(chat=AsyncMock(return_value=response('length')))
+    await RecordedClient(client, tmp_path, 'r').chat(**args)
+    larger = path_for(tmp_path, **{**args, 'max_tokens': 8000})
+    save(larger, {'key': larger.stem, 'state': 'inflight'})
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    with pytest.raises(RuntimeError, match='unknown_previous'):
+        await c.chat(**args)
+    assert c.blocked['reason'] == 'unknown_outcome'
+    assert client.chat.await_count == 1
+
+
+async def test_rejects_observation_from_other_half(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': [{'id': 1}, {'id': 2}]})}
+    wrong = SimpleNamespace(finish_reason='stop', content='{"observations":[{"doc_id":2}]}')
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[response('length'), wrong]))
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    with pytest.raises(ValueError, match='invalid_extraction_schema'):
+        await c.chat(**args)
+    assert client.chat.await_count == 2
