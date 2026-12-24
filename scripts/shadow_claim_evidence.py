@@ -41,7 +41,9 @@ class RecordedClient:
             return await self._request(key,kwargs)
 
     async def _request(self,key,kwargs):
-        path = self.directory / f"{key}.json"
+        return await self._request_at(self.directory / f"{key}.json", key, kwargs)
+
+    async def _request_at(self, path, key, kwargs):
         if path.exists():
             saved = json.loads(path.read_text(encoding="utf-8"))
             if saved.get("key") != key:
