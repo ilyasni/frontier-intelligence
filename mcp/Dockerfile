@@ -20,6 +20,7 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
         pydantic==2.7.1 \
         pydantic-settings==2.3.1 \
         httpx==0.27.0 \
+        socksio==1.0.0 \
         openai==1.54.4 \
         qdrant-client==1.12.0 \
         neo4j==5.23.1 \
@@ -36,6 +37,7 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
         pydantic==2.7.1 \
         pydantic-settings==2.3.1 \
         httpx==0.27.0 \
+        socksio==1.0.0 \
         openai==1.54.4 \
         qdrant-client==1.12.0 \
         neo4j==5.23.1 \

@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir --timeout 300 \
     pydantic-settings==2.3.1 \
     pyyaml==6.0.1 \
     httpx==0.27.0 \
+    socksio==1.0.0 \
     openai==1.54.4 \
     boto3==1.34.131 \
     qdrant-client==1.12.0 \
