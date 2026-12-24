@@ -49,10 +49,30 @@ jobs:
             dockerfile: crawl4ai/Dockerfile
           - service: paddleocr
             dockerfile: services/paddleocr/Dockerfile
+          - service: worker
+            dockerfile: worker/Dockerfile
+          - service: mcp
+            dockerfile: mcp/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -f "${{ matrix.dockerfile }}" -t "frontier-test:${{ matrix.service }}" .
+      - name: Initialize the HTTP transport without network access
+        if: matrix.service == 'worker' || matrix.service == 'mcp'
+        run: |
+          docker run --rm --network none -i \
+            -e DATABASE_URL=postgresql+asyncpg://test@localhost/test \
+            -e XRAY_PROBE_PROXY_URL=socks5://127.0.0.1:1080 \
+            "frontier-test:${{ matrix.service }}" python - <<'PY'
+          import asyncio
+          from worker.llm_router_client import LLMRouterClient
+
+          async def check():
+              client = LLMRouterClient()
+              await client.close()
+
+          asyncio.run(check())
+          PY
       - name: Chromium smoke test
         if: matrix.service == 'crawl4ai'
         run: |
