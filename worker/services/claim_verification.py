@@ -159,13 +159,14 @@ async def refine_and_scan(claim, documents, client, chat, *, workspace_id, max_v
         raise ValueError('invalid_claim_refinement')
     if not facets:
         return None, [], []
+    # Обоснование хранится полностью. Ограничения на сам тезис не меняются.
     if ('before' not in refined or any(not isinstance(refined.get(k),str) or not refined[k].strip()
-            or len(refined[k])>1000 for k in ('scope','reason'))):
+            or len(refined[k])>limit for k,limit in (('scope',1000),('reason',2000)))):
         raise ValueError('invalid_claim_refinement')
     if claim['kind']!='research' and refined['before'] in (None,''):
         return None, [], []
-    if any(not isinstance(refined.get(k),str) or (not refined[k].strip() and not
-            (claim['kind']=='research' and k=='before')) or len(refined[k])>1000 for k in ('before','scope','reason')):
+    if (not isinstance(refined['before'],str) or len(refined['before'])>1000 or
+            (claim['kind']!='research' and not refined['before'].strip())):
         raise ValueError('invalid_claim_refinement')
     revised={**claim,'before':refined['before'],'after':'; '.join(facets),
              'scope':refined['scope'],'facets':facets,'refinement_reason':refined['reason'],

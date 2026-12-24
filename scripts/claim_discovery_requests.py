@@ -59,6 +59,11 @@ def extraction_items(content, docs):
 class DiscoveryClient(RecordedClient):
     """На один кандидат. Хранит причину даже при общем коде ошибки анализатора."""
 
+    # У транспорта есть до 120 с на чтение ответа. Увеличенная версия
+    # запроса не должна наследовать оставшиеся секунды первого вызова.
+    dispatch_timeout_seconds = 130
+    claim_chat_timeout_seconds = 2 * dispatch_timeout_seconds + 5
+
     def __init__(self, client, directory, route):
         super().__init__(client, directory, route)
         self.blocked = None
@@ -121,7 +126,8 @@ class DiscoveryClient(RecordedClient):
             self.split_budget -= 1
         self.attempted = True
         try:
-            return await super()._send(path, key, kwargs)
+            return await asyncio.wait_for(
+                super()._send(path, key, kwargs), timeout=self.dispatch_timeout_seconds)
         except CapacityWait:
             self._block('capacity', key)
             raise
@@ -224,8 +230,8 @@ class DiscoveryClient(RecordedClient):
         if kwargs['system'] in (EXTRACT, CHANGE_EXTRACT):
             payload = json.loads(kwargs['user'])
             if 2 <= len(payload['documents']) <= MAX_BATCH_DOCUMENTS:
-                # Внешний timeout анализатора равен 90 с. Не начинаем
-                # очередной фрагмент на исходе времени. Журнал позволяет
+                # Не начинаем очередной фрагмент, если с начала разбора
+                # пакета прошло больше 30 с. Журнал позволяет
                 # продолжить со следующего фрагмента в штатном запуске.
                 self.split_budget = 2
                 self.split_deadline = started + 30

@@ -206,9 +206,12 @@ def _chunks(doc: dict) -> list[dict]:
 
 
 async def _chat(client: Any, system: str, payload: dict, max_tokens: int) -> dict:
+    # Discovery ограничивает каждую отправку отдельно и может выполнить
+    # несколько последовательных запросов/фрагментов внутри одного chat.
+    timeout = getattr(type(client), "claim_chat_timeout_seconds", 90)
     response = await asyncio.wait_for(client.chat(
         system=system, user=json.dumps(payload, ensure_ascii=False, sort_keys=True),
-        task="mcp_synthesis", max_tokens=max_tokens), timeout=90)
+        task="mcp_synthesis", max_tokens=max_tokens), timeout=timeout)
     if getattr(response, "finish_reason", None) != "stop":
         raise ValueError("incomplete_model_response")
     body=response.content

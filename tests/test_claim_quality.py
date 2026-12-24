@@ -236,3 +236,70 @@ async def test_previous_single_receipt_precedes_compact_prompt_even_inside_split
             assert c.blocked["request_key"] == key(parts[0])
             assert c.blocked["reason"] == ("truncated" if state == "length" else "unknown_outcome")
     assert api.chat.await_count == int(nested)
+
+
+async def test_expansion_does_not_share_a_single_transport_timeout(tmp_path, monkeypatch):
+    import asyncio
+    from worker.services.claim_evidence import _chat
+
+    elapsed = 0
+    deadlines = []
+
+    async def simulated_wait(coro, timeout):
+        begin = elapsed
+        deadlines.append(timeout)
+        result = await coro
+        if elapsed - begin > timeout:
+            raise asyncio.TimeoutError
+        return result
+
+    async def send(**kwargs):
+        nonlocal elapsed
+        elapsed += 55 if kwargs["max_tokens"] == 4000 else 110
+        return reply("", "length") if kwargs["max_tokens"] == 4000 else reply()
+
+    api = SimpleNamespace(chat=AsyncMock(side_effect=send))
+    monkeypatch.setattr(asyncio, "wait_for", simulated_wait)
+    data = await _chat(discovery(tmp_path, api), "verify", {}, 4000)
+    assert data == {"observations": []}
+    assert len(deadlines) == 3 and deadlines[0] > sum(deadlines[1:])
+    assert all(120 < limit <= 135 for limit in deadlines[1:])
+    assert api.chat.await_count == 2
+    plain = SimpleNamespace(chat=AsyncMock(return_value=reply()))
+    await _chat(plain, "verify", {}, 4000)
+    assert deadlines[-1] == 90
+
+
+@pytest.mark.parametrize("reason_size,scope_size,allowed", [
+    (1015, 96, True), (2000, 1000, True), (2001, 96, False), (10, 1001, False), (0, 50, False),
+])
+async def test_refinement_reason_has_a_separate_limit(reason_size, scope_size, allowed):
+    from worker.services.claim_verification import refine_and_scan
+
+    claim = dict(kind="research", research_relation="question_convergence",
+                 before="", after="observed", scope="task")
+    answer = dict(before="", scope="s" * scope_size, reason="r" * reason_size,
+                  facets=["observed"], research_relation=claim["research_relation"])
+    result = refine_and_scan(claim, [], None, AsyncMock(return_value=answer),
+                             workspace_id="design", max_verify_chars=96000)
+    if allowed:
+        revised, _, _ = await result
+        assert revised["refinement_reason"] == answer["reason"]
+    else:
+        with pytest.raises(ValueError, match="invalid_claim_refinement"):
+            await result
+
+
+async def test_zero_candidate_budget_only_reads_existing_publication_receipts(tmp_path):
+    from scripts.refresh_claim_signals import publication_client
+
+    api = SimpleNamespace(chat=AsyncMock(return_value=reply()))
+    args = request(system="translate")
+    cache = publication_client(api, tmp_path, "route", 0)
+    with pytest.raises(RuntimeError, match="missing_receipt"):
+        await cache.chat(**args)
+    assert not list(tmp_path.iterdir())
+    api.chat.assert_not_awaited()
+    await publication_client(api, tmp_path, "route", 1).chat(**args)
+    assert (await cache.chat(**args)).finish_reason == "stop"
+    api.chat.assert_awaited_once()
