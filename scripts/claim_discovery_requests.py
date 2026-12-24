@@ -21,6 +21,7 @@ class DiscoveryClient(RecordedClient):
         self.cache_only = False
         self.expanded = False
         self.authorized_keys = set()
+        self.split_budget = None
 
     def _block(self, reason, key):
         self.blocked = {'reason': reason, 'request_key': key}
@@ -29,9 +30,12 @@ class DiscoveryClient(RecordedClient):
         if self.cache_only:
             self._block('missing_receipt', key)
             raise RuntimeError('missing_receipt')
-        if not self.available:
+        if not self.available or (self.split_budget is not None and (
+                self.split_budget <= 0 or asyncio.get_running_loop().time() >= self.split_deadline)):
             self._block('batch_limit', key)
             raise RuntimeError('batch_limit')
+        if self.split_budget is not None:
+            self.split_budget -= 1
         self.attempted = True
         try:
             return await super()._send(path, key, kwargs)
@@ -75,15 +79,35 @@ class DiscoveryClient(RecordedClient):
         self._block('truncated', self.truncated_key)
         raise RuntimeError('claim_output_truncated')
 
+    async def _known_expansion(self, kwargs):
+        larger = {**kwargs, 'max_tokens': min(8192, 2 * kwargs['max_tokens'])}
+        key = digest({'route': self.route, 'request': larger})
+        if not (self.directory / f'{key}.json').exists():
+            return larger, None
+        result = await super().chat(**larger)
+        if result.finish_reason == 'length' and key in self.authorized_keys:
+            self._truncated()
+        return larger, result
+
     async def _split_extraction(self, kwargs, payload):
         docs = payload['documents']
         mid = len(docs) // 2
         observations = []
         for half in (docs[:mid], docs[mid:]):
-            user = json.dumps({**payload, 'documents': half}, ensure_ascii=False, sort_keys=True)
-            part = await super().chat(**{**kwargs, 'user': user})
+            subset = {**payload, 'documents': half}
+            user = json.dumps(subset, ensure_ascii=False, sort_keys=True)
+            args = {**kwargs, 'user': user}
+            part = await super().chat(**args)
             if part.finish_reason == 'length':
-                self._truncated()
+                if self.truncated_key in self.authorized_keys:
+                    self._truncated()
+                _, expanded = await self._known_expansion(args)
+                if expanded is None or expanded.finish_reason == 'length':
+                    if len(half) == 1:
+                        self._truncated()
+                    observations.extend(await self._split_extraction(kwargs, subset))
+                    continue
+                part = expanded
             if part.finish_reason != 'stop':
                 raise ValueError('incomplete_model_response')
             items = _strict_json_object(part.content)['observations']
@@ -93,11 +117,12 @@ class DiscoveryClient(RecordedClient):
             ):
                 raise ValueError('invalid_extraction_schema')
             observations.extend(items)
-        return SimpleNamespace(finish_reason='stop', content=json.dumps({'observations': observations}))
+        return observations
 
     async def chat(self, **kwargs):
         if self.blocked:
             raise RuntimeError('candidate_deferred')
+        started = asyncio.get_running_loop().time()
         result = await super().chat(**kwargs)
         if getattr(result, 'finish_reason', None) != 'length':
             return result
@@ -108,24 +133,27 @@ class DiscoveryClient(RecordedClient):
         limit = kwargs['max_tokens']
         if limit >= 8192:
             self._truncated()
-        larger = {**kwargs, 'max_tokens': min(8192, 2 * limit)}
-        key = digest({'route': self.route, 'request': larger})
-        previous = (self.directory / f'{key}.json').exists()
         self.cache_only = False
-        if previous:
-            result = await super().chat(**larger)
-            if result.finish_reason != 'length':
-                return result
-            if key in self.authorized_keys:
-                self._truncated()
+        larger, previous = await self._known_expansion(kwargs)
+        if previous is not None and previous.finish_reason != 'length':
+            return previous
         if self.expanded:
             self._truncated()
         self.expanded = True
         if kwargs['system'] == EXTRACT:
             payload = json.loads(kwargs['user'])
             if 2 <= len(payload['documents']) <= MAX_BATCH_DOCUMENTS:
-                return await self._split_extraction(kwargs, payload)
-        if not previous:
+                # Внешний timeout анализатора равен 90 с. Не начинаем
+                # очередной фрагмент на исходе времени. Журнал позволяет
+                # продолжить со следующего фрагмента в штатном запуске.
+                self.split_budget = 2
+                self.split_deadline = started + 30
+                try:
+                    observations = await self._split_extraction(kwargs, payload)
+                finally:
+                    self.split_budget = None
+                return SimpleNamespace(finish_reason='stop', content=json.dumps({'observations': observations}))
+        if previous is None:
             result = await super().chat(**larger)
             if result.finish_reason != 'length':
                 return result

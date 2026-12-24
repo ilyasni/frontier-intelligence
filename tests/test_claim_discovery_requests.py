@@ -234,3 +234,93 @@ async def test_rejects_observation_from_other_half(tmp_path):
     with pytest.raises(ValueError, match='invalid_extraction_schema'):
         await c.chat(**args)
     assert client.chat.await_count == 2
+
+
+async def test_nested_extraction_resumes_only_unsent_chunks_within_per_run_cap(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    docs = [{'id': i // 2, 'chunk_index': i % 2} for i in range(4)]
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': docs}, sort_keys=True)}
+    ok = SimpleNamespace(content='{"observations":[]}', finish_reason='stop')
+    client = SimpleNamespace(chat=AsyncMock(side_effect=[
+        response('length'), response('length'), ok, ok, ok]))
+    for reason in ('batch_limit', None, None):
+        c = DiscoveryClient(client, tmp_path, 'r')
+        c.available = True
+        before = client.chat.await_count
+        if reason:
+            with pytest.raises(RuntimeError, match=reason):
+                await c.chat(**args)
+            assert c.blocked['reason'] == reason
+        else:
+            assert json.loads((await c.chat(**args)).content)['observations'] == []
+        assert client.chat.await_count - before <= (3 if before == 0 else 2)
+    assert [json.loads(a.kwargs['user'])['documents'] for a in client.chat.await_args_list] == [
+        docs, docs[:2], docs[:1], docs[1:2], docs[2:]]
+
+
+async def test_nested_extraction_never_splits_a_one_time_repeat(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    docs = [{'id': i} for i in range(4)]
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': docs}, sort_keys=True)}
+    half = path_for(tmp_path, **{**args, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': docs[:2]}, sort_keys=True)})
+    save(half, {'key': half.stem, 'state': 'inflight'})
+    once = tmp_path / 'retry_once' / half.name
+    once.parent.mkdir()
+    save(once, {'key': half.stem, 'state': 'authorized_once'})
+    client = SimpleNamespace(chat=AsyncMock(return_value=response('length')))
+    for _ in range(2):
+        c = DiscoveryClient(client, tmp_path, 'r')
+        c.available = True
+        with pytest.raises(RuntimeError, match='truncated'):
+            await c.chat(**args)
+        assert c.blocked['request_key'] == half.stem
+    assert client.chat.await_count == 2
+
+
+async def test_slow_fragment_defers_next_call_and_preserves_receipts(tmp_path):
+    from worker.services.claim_evidence import EXTRACT
+    args = {**ARGS, 'system': EXTRACT, 'user': json.dumps(
+        {'workspace_id': 'design', 'documents': [{'id': 1}, {'id': 2}]})}
+    ok = SimpleNamespace(content='{"observations":[]}', finish_reason='stop')
+    async def slow(**kwargs):
+        if kwargs == args:
+            return response('length')
+        c.split_deadline = 0
+        return ok
+    client = SimpleNamespace(chat=AsyncMock(side_effect=slow))
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    with pytest.raises(RuntimeError, match='batch_limit'):
+        await c.chat(**args)
+    assert client.chat.await_count == 2
+    assert len(list(tmp_path.glob('*.json'))) == 2
+    c = DiscoveryClient(client, tmp_path, 'r')
+    c.available = True
+    assert (await c.chat(**args)).finish_reason == 'stop'
+    assert client.chat.await_count == 3
+
+
+def test_textfile_separates_waiting_from_incomplete_retries(tmp_path):
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / 'scripts' / 'run_claim_signals.sh'
+    export = script.read_text(encoding='utf-8').split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    latest = tmp_path / 'latest.json'
+    save(latest, dict(deferred=15, blocked_candidates=8, blocked_requests=2))
+    once = tmp_path / 'requests' / 'retry_once'
+    once.mkdir(parents=True)
+    for i, state in enumerate(['authorized_once', 'capacity_deferred', 'complete', 'inflight', 'complete']):
+        save(once / f'private{i}.json', dict(key=f'private{i}', state=state,
+             response={'finish_reason': 'length' if i == 4 else 'stop'}))
+    subprocess.run([sys.executable, '-', str(latest), str(tmp_path)], input=export, text=True, check=True)
+    data = (tmp_path / 'frontier_claim_discovery.prom').read_text()
+    assert 'frontier_claim_discovery_deferred_candidates 15\n' in data
+    assert 'frontier_claim_discovery_retry_once{state="waiting"} 2\n' in data
+    assert 'frontier_claim_discovery_retry_once{state="completed"} 1\n' in data
+    assert 'frontier_claim_discovery_retry_once{state="unresolved"} 2\n' in data
+    assert 'private' not in data
