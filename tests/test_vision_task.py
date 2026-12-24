@@ -156,7 +156,9 @@ async def test_vision_task_uploads_album_summary_and_marks_group(monkeypatch) ->
     task.redis.xadd.assert_awaited_once()
 
 
-async def test_vision_task_requeues_failed_event_before_dlq_threshold() -> None:
+async def test_vision_task_requeues_failed_event_before_dlq_threshold(monkeypatch) -> None:
+    requeue = AsyncMock(return_value=1)
+    monkeypatch.setattr("worker.tasks.vision_task.requeue_pending", requeue)
     task = VisionTask.__new__(VisionTask)
     task.settings = SimpleNamespace(
         vision_max_delivery_count=3,
@@ -170,10 +172,11 @@ async def test_vision_task_requeues_failed_event_before_dlq_threshold() -> None:
         RuntimeError("boom"),
     )
 
-    task.redis.xack.assert_awaited_once_with("stream:posts:vision", "vision_workers", "1-0")
-    task.redis.xadd.assert_awaited_once()
-    stream_name, payload = task.redis.xadd.await_args.args
-    assert stream_name == "stream:posts:vision"
+    task.redis.xack.assert_not_awaited()
+    task.redis.xadd.assert_not_awaited()
+    requeue.assert_awaited_once()
+    client, stream_name, group, mid, payload = requeue.await_args.args
+    assert (client, stream_name, group, mid) == (task.redis, "stream:posts:vision", "vision_workers", "1-0")
     assert payload["delivery_count"] == "2"
 
 

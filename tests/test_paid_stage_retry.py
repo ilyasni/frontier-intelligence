@@ -15,6 +15,75 @@ from worker.tasks.reindex_task import ReindexTask
 redis = test_wormsoft_credit_ledger.redis
 
 
+@pytest.mark.parametrize("album", [False, True])
+async def test_vision_capacity_yields_to_next_event_without_repaying(redis, monkeypatch, album):
+    import json
+    from shared.redis_client import RedisClient
+    from shared.wormsoft_http import CapacityWait
+    from worker.tasks import vision_task as vision
+
+    stream = f"test:vision:{uuid.uuid4().hex}"
+    monkeypatch.setattr(vision, "STREAM_IN", stream)
+    monkeypatch.setattr(vision, "paddle_ocr_upload", AsyncMock(return_value="текст"))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    task = vision.VisionTask.__new__(vision.VisionTask)
+    task.redis = RedisClient("redis://unused")
+    task.redis.redis = redis
+    task.settings = SimpleNamespace(paddleocr_url="http://unused", vision_claim_idle_ms=0)
+    task._save_enrichment = AsyncMock()
+    task._update_vision_status = AsyncMock()
+    task._upsert_media_object = AsyncMock()
+    task._download_from_s3 = AsyncMock(side_effect=lambda path: path.encode())
+    paid = [{"labels": ["first"]}] if album else []
+    task.gigachat = SimpleNamespace(vision=AsyncMock(side_effect=[
+        *paid, CapacityWait("reserved"), CapacityWait("reserved"), {"labels": ["last"]},
+    ]))
+    data = {"post_id": uuid.uuid4().hex, "workspace_id": "design", "source_id": "s",
+            "media_s3_keys": json.dumps(["first.jpg", "last.jpg"] if album else ["last.jpg"])}
+    key = None
+    try:
+        await redis.xgroup_create(stream, vision.GROUP, id="0", mkstream=True)
+        await redis.xadd(stream, data)
+        await redis.xadd(stream, {**data, "post_id": "next", "vision_mode": "skip"})
+        async def read():
+            return (await task.redis.xreadgroup(stream, vision.GROUP, "test-reader", block_ms=10))[0]
+
+        first_id, first_data = await read()
+        await task.process_event(first_id, first_data)
+        task._save_enrichment.assert_not_awaited()
+        task._update_vision_status.assert_not_awaited()
+        if album:
+            # Redis успел перенести альбом, но клиент потерял ответ.
+            task.settings.vision_max_delivery_count = 5
+            await task._handle_failed_event(first_id, first_data, TimeoutError())
+            assert await redis.xlen(stream) == 3
+        await task.process_event(*await read())
+        task._update_vision_status.assert_awaited_once_with("next", "skipped")
+        pending = await task._reclaim_pending()
+        retry = pending[0] if pending else await read()
+        assert retry[1]["post_id"] == data["post_id"]
+        if album:
+            from shared.events.posts_vision_v1 import PostVisionEvent
+
+            key = vision._progress_key(PostVisionEvent.model_validate(data), first_id)
+            assert 0 < await redis.ttl(key) <= 7 * 86400
+            with pytest.raises(RuntimeError, match="vision_progress_unavailable"):
+                await task.process_event(retry[0], {**retry[1], "workspace_id": "auto_hmi"})
+        monkeypatch.setattr(vision, "STREAM_POSTS_REINDEX", stream + ":out")
+        await task.process_event(*retry)
+        saved = task._save_enrichment.await_args.args[2]
+        assert [i["labels"] for i in saved["items"]] == ([["first"]] if album else []) + [["last"]]
+        assert saved["ocr_text"] == ("текст текст" if album else "текст")
+        assert [c.args[0] for c in task.gigachat.vision.await_args_list] == (
+            ([b"first.jpg"] if album else []) + [b"last.jpg"] * 3
+        )
+        assert (await redis.xpending(stream, vision.GROUP))["pending"] == 0
+    finally:
+        await redis.delete(stream, stream + ":out")
+        if key is not None:
+            await redis.delete(key)
+
+
 class UpstreamFailure(Exception):
     status_code = 500
 

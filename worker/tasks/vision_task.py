@@ -19,6 +19,7 @@ from shared.events.posts_vision_v1 import PostVisionEvent
 from shared.reindex import STREAM_POSTS_REINDEX, build_post_reindex_event
 from shared.redis_client import RedisClient
 from shared.s3 import make_s3_client
+from worker.enrichment_stage import defer_capacity, requeue_pending
 from worker.llm_router_client import LLMRouterClient
 from worker.paddle_ocr_client import paddle_ocr_upload
 from shared.stream_consumers import cleanup_dead_consumers, consumer_name
@@ -109,6 +110,13 @@ def _should_run_paddle_ocr(vision_mode: str, mime: str) -> bool:
     return vision_mode != "skip" and mime.startswith("image/")
 
 
+def _progress_key(event: PostVisionEvent, origin: str) -> str:
+    # event_id может генерироваться заново при каждой валидации старого события.
+    binding = event.model_dump(exclude={"event_id"})
+    digest = hashlib.sha256(json.dumps([origin, binding], sort_keys=True).encode()).hexdigest()
+    return f"frontier:vision:progress:v1:{event.workspace_id}:{digest}"
+
+
 class VisionTask:
     def __init__(self):
         settings = get_settings()
@@ -166,11 +174,10 @@ class VisionTask:
         if delivery_count >= max(1, int(self.settings.vision_max_delivery_count or 1)):
             await self._send_to_dlq(msg_id, data, str(exc), delivery_count)
             return
-        await self.redis.xack(STREAM_IN, GROUP, msg_id)
-        await self.redis.xadd(
-            STREAM_IN,
-            {**data, "delivery_count": str(delivery_count)},
-        )
+        if not await requeue_pending(
+            self.redis, STREAM_IN, GROUP, msg_id, {**data, "delivery_count": str(delivery_count)},
+        ):
+            return
         logger.warning(
             "Vision event requeued post=%s msg_id=%s delivery_count=%d err=%s",
             str(data.get("post_id") or "")[:8],
@@ -357,15 +364,26 @@ class VisionTask:
             return
 
         items = []
-        all_labels: list[str] = []
-        all_ocr_parts: list[str] = []
+        start = 0
+        origin = data.get("vision_resume")
+        if origin:
+            checkpoint = await self.redis.redis.get(_progress_key(event, origin))
+            if not checkpoint:
+                # Не покупать обработанные изображения заново при утрате прогресса.
+                raise RuntimeError("vision_progress_unavailable")
+            stored = json.loads(checkpoint)
+            items, start = stored["items"], stored["next_index"]
+            if not items or not 0 < start < len(event.media_s3_keys):
+                raise RuntimeError("invalid_vision_progress")
+        all_labels = [label for item in items for label in item.get("labels", [])]
+        all_ocr_parts = [item["ocr_text"] for item in items if item.get("ocr_text")]
         paddleocr_url = (
             self.gigachat.setting_str("paddleocr_url", self.settings.paddleocr_url)
             if self.gigachat and hasattr(self.gigachat, "setting_str")
             else self.settings.paddleocr_url
         )
 
-        for s3_key in event.media_s3_keys:
+        for index, s3_key in enumerate(event.media_s3_keys[start:], start=start):
             image_bytes = await self._download_from_s3(s3_key)
             if not image_bytes:
                 logger.warning("Skipping missing media %s for post %s", s3_key, event.post_id[:8])
@@ -380,25 +398,38 @@ class VisionTask:
                 result["vision_skip_reason"] = skip_reason
             else:
                 try:
-                    # Пока запрос не отправлен, ждём на текущем изображении.
-                    # Предыдущие ответы остаются в items, событие остаётся в PEL.
-                    delay = 2
-                    while True:
-                        try:
-                            vision_response = await self.gigachat.vision(
-                                image_bytes,
-                                quality_tier=event.quality_tier,
-                            )
-                            break
-                        except CapacityWait:
-                            logger.info("vision_capacity_deferred wait_s=%d", delay)
-                            await asyncio.sleep(delay)
-                            delay = min(30, delay * 2)
+                    # Один короткий повтор. Долгое ожидание лимита останавливает
+                    # единственный consumer вместе с заданиями без вызова модели.
+                    try:
+                        vision_response = await self.gigachat.vision(
+                            image_bytes, quality_tier=event.quality_tier,
+                        )
+                    except CapacityWait:
+                        await asyncio.sleep(2)
+                        vision_response = await self.gigachat.vision(
+                            image_bytes, quality_tier=event.quality_tier,
+                        )
                     if isinstance(vision_response, dict):
                         result = vision_response
                     else:
                         result = vision_response.parsed or _empty_vision_result()
                         llm_meta = _vision_llm_meta(vision_response)
+                except CapacityWait:
+                    logger.info("vision_capacity_deferred msg=%s index=%d", msg_id, index)
+                    # Без нового результата достаточно штатного XAUTOCLAIM.
+                    # Исходное сообщение остаётся в PEL, без ACK и без копии.
+                    if items and index > start:
+                        # В stream попадает только ссылка на прогресс альбома.
+                        # Старый ключ остаётся доступен при потере ответа Redis.
+                        key = _progress_key(event, msg_id)
+                        # Обработчик ошибок тоже должен передать ссылку. Если Redis
+                        # не сохранил результат, повтор остановится до вызова модели.
+                        data["vision_resume"] = msg_id
+                        await self.redis.redis.setex(
+                            key, 7 * 86400, json.dumps({"items": items, "next_index": index}),
+                        )
+                        await defer_capacity(self.redis, STREAM_IN, GROUP, msg_id, data)
+                    return
                 except Exception as exc:
                     vision_error = _vision_error_payload(exc)
                     kind = vision_error["kind"]

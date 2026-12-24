@@ -122,6 +122,12 @@ return redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 """
 
 
+async def requeue_pending(client, stream, group, msg_id, payload):
+    """Переносим только неподтверждённое сообщение в пределах того же stream."""
+    fields = [part for pair in payload.items() for part in pair]
+    return await client.redis.eval(_DEFER, 1, stream, group, msg_id, STREAM_MAXLEN, *fields)
+
+
 async def defer_capacity(client, stream, group, msg_id, data):
     """У локальной очереди свой backoff. Счётчики попыток LLM не меняются."""
     count = max(0, min(5, int(data.get("capacity_defer", 0))))
@@ -130,8 +136,7 @@ async def defer_capacity(client, stream, group, msg_id, data):
     await asyncio.sleep(delay)
     # Данные поступают из XREADGROUP как строки. Сохраняем их без повторного JSON.
     payload = {**data, "capacity_defer": str(min(count + 1, 5))}
-    fields = [part for pair in payload.items() for part in pair]
-    await client.redis.eval(_DEFER, 1, stream, group, msg_id, STREAM_MAXLEN, *fields)
+    await requeue_pending(client, stream, group, msg_id, payload)
 
 
 async def run_stage(redis, workspace_id, post_id, stage, task, chain, **inputs):
