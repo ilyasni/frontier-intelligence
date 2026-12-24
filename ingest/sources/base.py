@@ -219,6 +219,17 @@ class AbstractSource(abc.ABC):
                     emitted_count=0,
                 )
             return 0
+        except asyncio.CancelledError:
+            # Не сдвигаем checkpoint при прерывании сбора или публикации.
+            if run_id:
+                await self.runtime_store.finish_run(
+                    run_id,
+                    status="error",
+                    fetched_count=self._fetched_count,
+                    emitted_count=self._emitted_count,
+                    error_text="interrupted_by_ingest_shutdown",
+                )
+            raise
         except Exception as exc:
             error_text = f"{type(exc).__name__}: {exc}".strip()
             logger.exception("[%s] run failed: %s", self.source_id, error_text)

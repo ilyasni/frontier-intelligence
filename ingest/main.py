@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import signal
 import sys
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -108,7 +109,38 @@ def build_source_config(row: dict) -> dict:
     return config
 
 
-async def run_source(source_row: dict, redis: RedisClient, rotator, runtime_store: SourceRuntimeStore):
+class SourceJobs:
+    """Дожидаемся текущих сборов до отключения PostgreSQL и Redis."""
+
+    def __init__(self):
+        self._active = set()
+        self._stopping = False
+
+    async def run(self, source):
+        # Проверяем после захвата Telegram lock. Ожидающие его задачи ещё не
+        # начинали сбор и не должны стартовать во время остановки.
+        if self._stopping:
+            return
+        task = asyncio.current_task()
+        self._active.add(task)
+        try:
+            await source.run()
+        finally:
+            self._active.discard(task)
+
+    async def stop(self, timeout: float = 45):
+        self._stopping = True
+        if not self._active:
+            return
+        logger.info("Waiting for %d active source jobs", len(self._active))
+        _, pending = await asyncio.wait(self._active.copy(), timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def run_source(source_row: dict, redis: RedisClient, rotator, runtime_store: SourceRuntimeStore, jobs: SourceJobs):
     source_type = canonical_source_type(source_row["source_type"])
     config = build_source_config(source_row)
 
@@ -145,9 +177,9 @@ async def run_source(source_row: dict, redis: RedisClient, rotator, runtime_stor
     source = cls(**kwargs)
     if source_type == "telegram" and rotator:
         async with _telegram_run_lock:
-            await source.run()
+            await jobs.run(source)
     else:
-        await source.run()
+        await jobs.run(source)
 
 
 async def schedule_all(
@@ -156,7 +188,10 @@ async def schedule_all(
     rotator,
     settings,
     runtime_store: SourceRuntimeStore,
+    jobs: SourceJobs | None = None,
 ):
+    if jobs is None:
+        jobs = SourceJobs()
     sources = await load_sources(settings.database_url)
     logger.info("Loaded %d enabled sources", len(sources))
 
@@ -187,7 +222,7 @@ async def schedule_all(
             "interval",
             minutes=interval,
             id=job_id,
-            args=[row, redis, rotator, runtime_store],
+            args=[row, redis, rotator, runtime_store, jobs],
             max_instances=1,
             coalesce=True,
             # Desynchronize hourly sources permanently: without jitter the phases of
@@ -247,12 +282,16 @@ async def main():
         sys.exit(1)
 
     scheduler = AsyncIOScheduler()
+    jobs = SourceJobs()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, stop.set)
 
     scheduler.add_job(
         schedule_all,
         "interval",
         minutes=5,
-        args=[scheduler, redis, rotator, settings, runtime_store],
+        args=[scheduler, redis, rotator, settings, runtime_store, jobs],
         id="reload_sources",
         next_run_time=datetime.datetime.now(),
     )
@@ -261,12 +300,12 @@ async def main():
     logger.info("Ingest scheduler started")
 
     try:
-        while True:
-            await asyncio.sleep(60)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        pass
+        await stop.wait()
     finally:
-        scheduler.shutdown()
+        scheduler.pause()
+        await jobs.stop()
+        scheduler.shutdown(wait=False)
+        loop.remove_signal_handler(signal.SIGTERM)
         if rotator:
             await rotator.close_all()
         await redis.disconnect()
