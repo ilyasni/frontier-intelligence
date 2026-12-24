@@ -324,6 +324,16 @@ async def locked_run(args):
         await client.close()
 
 
+async def run_cli(args):
+    # В отдельном процессе CLI транспорт учёта Wormsoft использует общий
+    # Redis pool. Закрываем его после клиента, пока event loop ещё работает.
+    from shared.redis_client import get_pool
+    try:
+        return await run(args)
+    finally:
+        await get_pool().disconnect()
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir',type=Path,required=True)
@@ -336,7 +346,7 @@ if __name__=='__main__':
     args=parser.parse_args()
     if args.max_new_candidates<0 or args.max_pairs<0:parser.error('limits must be nonnegative')
     if args.lifecycle_only and not args.apply:parser.error('--lifecycle-only requires --apply')
-    result=asyncio.run(run(args))
+    result=asyncio.run(run_cli(args))
     print(json.dumps({'run_id':result['run_id'],'completed':len(result['results']),
         'deferred':len(result['deferred']),'errors':len(result['errors']),
         'blocked_requests':result.get('blocked_requests',0),'blocked_candidates':len(result.get('blocked',[])),

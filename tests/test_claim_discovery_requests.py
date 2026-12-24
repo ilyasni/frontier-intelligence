@@ -324,3 +324,20 @@ def test_textfile_separates_waiting_from_incomplete_retries(tmp_path):
     assert 'frontier_claim_discovery_retry_once{state="completed"} 1\n' in data
     assert 'frontier_claim_discovery_retry_once{state="unresolved"} 2\n' in data
     assert 'private' not in data
+
+
+@pytest.mark.parametrize('fail', [False, True])
+async def test_cli_disconnects_shared_redis_before_loop_exit(monkeypatch, fail):
+    from scripts import refresh_claim_signals as signals
+    from shared import redis_client
+
+    pool = SimpleNamespace(disconnect=AsyncMock())
+    monkeypatch.setattr(redis_client, 'get_pool', lambda: pool)
+    monkeypatch.setattr(signals, 'run', AsyncMock(return_value={'ok': True},
+                        side_effect=ValueError('bad run') if fail else None))
+    if fail:
+        with pytest.raises(ValueError, match='bad run'):
+            await signals.run_cli(None)
+    else:
+        assert await signals.run_cli(None) == {'ok': True}
+    pool.disconnect.assert_awaited_once_with()
