@@ -1,0 +1,10 @@
+[Unit]
+Description=Age accepted Frontier research independently of discovery
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/frontier-intelligence
+ExecStart=/bin/bash /opt/frontier-intelligence/scripts/run_claim_signals.sh --apply --lifecycle-only
+TimeoutStartSec=5min

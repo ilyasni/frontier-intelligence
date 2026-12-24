@@ -89,9 +89,9 @@ async def test_display_workspace_isolation(monkeypatch):
         assert (await feed.get_display_feed(view))["cards"][0]["title"] == "Перевод"
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM display_title_translations WHERE workspace_id = 'design'"))
-            rows = await conn.execute(text(titles._PENDING), {"workspaces": ["design"], "limit": 1})
+            rows = await conn.execute(text(titles._PENDING), {"workspaces": ["design"], "limit": 1, "retry_failed": False})
             assert rows.mappings().one()["workspace_id"] == "design"
-        assert (await feed.get_display_feed(view))["cards"][0]["title"] == "Original"
+        assert (await feed.get_display_feed(view))["cards"][0]["title"] == "Переводится: Original"
     finally:
         try:
             async with engine.begin() as conn:

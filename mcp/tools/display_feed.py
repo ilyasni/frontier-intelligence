@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import UTC, datetime
 
@@ -40,7 +42,8 @@ class DisplayFeedRequest(BaseModel):
 _CANDIDATES = """
     SELECT 'trend' AS kind, tc.id, tc.workspace_id AS workspace,
            tc.title, tc.title_ru, tc.insight AS summary,
-           tc.created_at, tc.doc_ids,
+           tc.created_at, NULL::timestamptz AS first_original_at,
+           NULL::timestamptz AS last_original_at, tc.doc_ids, NULL::jsonb AS source_ids,
            COALESCE(tc.doc_count, 0) AS doc_count,
            COALESCE(tc.source_count, 0) AS source_count,
            CASE WHEN tc.signal_stage = 'stable'
@@ -56,8 +59,12 @@ _CANDIDATES = """
       AND tc.pipeline = 'stable' AND tc.signal_stage = 'stable'
     UNION ALL
     SELECT 'emerging' AS kind, es.id, es.workspace_id AS workspace,
-           es.title, NULL AS title_ru, NULL AS summary,
-           es.created_at, es.doc_ids,
+           es.title, NULL AS title_ru,
+           es.explainability->'claim_pipeline'->>'summary_ru' AS summary,
+           es.created_at,
+           CASE WHEN es.signal_key LIKE 'claim-evidence:%' THEN es.first_seen_at END AS first_original_at,
+           CASE WHEN es.signal_key LIKE 'claim-evidence:%' THEN es.last_seen_at END AS last_original_at,
+           es.doc_ids, es.source_ids,
            jsonb_array_length(COALESCE(es.doc_ids, '[]'::jsonb)) AS doc_count,
            COALESCE(es.source_count, 0) AS source_count,
            es.signal_stage AS stage
@@ -98,9 +105,86 @@ def _epoch(value: datetime | None) -> int | None:
     return int(value.timestamp()) if value else None
 
 
+_STAGE_ORDER = {"urgent": 0, "stable": 1, "emerging": 2, "weak": 3}
+
+
+def _same_claim(left: dict, right: dict) -> bool:
+    left_title = _SPACE.sub(" ", str(left["title"]).strip()).casefold()
+    right_title = _SPACE.sub(" ", str(right["title"]).strip()).casefold()
+    if left["workspace"] != right["workspace"] or left_title != right_title:
+        return False
+    left_docs = set(left.get("doc_ids") or [])
+    right_docs = set(right.get("doc_ids") or [])
+    smaller = min(len(left_docs), len(right_docs))
+    overlap = len(left_docs & right_docs)
+    return smaller >= 5 and overlap >= 5 and overlap / smaller >= 0.9
+
+
+def _deduplicate_candidates(rows: list[dict]) -> list[dict]:
+    """Merge only exact claims with substantial shared evidence, retaining source IDs."""
+    buckets: dict[tuple[str, str], list[list[dict]]] = {}
+    for row in rows:
+        key = (row["workspace"], _SPACE.sub(" ", str(row["title"]).strip()).casefold())
+        groups = buckets.setdefault(key, [])
+        group = next(
+            (group for group in groups if all(_same_claim(row, member) for member in group)),
+            None,
+        )
+        if group is None:
+            groups.append([row])
+        else:
+            group.append(row)
+    result = []
+    for groups in buckets.values():
+        for group in groups:
+            winner = min(group, key=lambda row: (
+                _STAGE_ORDER[row["stage"]], -int(row.get("doc_count") or 0),
+                -int(row.get("source_count") or 0), str(row["kind"]), str(row["id"]),
+            ))
+            merged = winner.copy()
+            if len(group) > 1:
+                dates = [row["created_at"] for row in group if row.get("created_at") is not None]
+                merged["created_at"] = min(dates) if dates else None
+            merged["doc_ids"] = sorted({doc for row in group for doc in (row.get("doc_ids") or [])})
+            merged["doc_count"] = len(merged["doc_ids"]) if len(group) > 1 else winner["doc_count"]
+            if not (merged.get("cached_title_ru") or merged.get("title_ru")):
+                merged["cached_title_ru"] = next(
+                    (row.get("cached_title_ru") or row.get("title_ru") for row in group
+                     if row.get("cached_title_ru") or row.get("title_ru")),
+                    None,
+                )
+            if len(group) > 1 and all(isinstance(row.get("source_ids"), list) for row in group):
+                merged["source_ids"] = sorted(
+                    {source for row in group for source in row["source_ids"]}
+                )
+                merged["source_count"] = len(merged["source_ids"])
+            elif len(group) > 1:
+                merged["source_count"] = max(int(row.get("source_count") or 0) for row in group)
+                merged["source_ids"] = None
+            merged["merged_entity_ids"] = sorted({str(row["id"]) for row in group})
+            result.append(merged)
+    return result
+
+
+def _attach_evidence(row: dict, evidence: dict) -> dict:
+    card_row = {**row, **evidence}
+    if (
+        len(row["merged_entity_ids"]) > 1
+        and evidence.get("matched_doc_count") == len(row["doc_ids"])
+        and evidence.get("attributed_doc_count") == len(row["doc_ids"])
+    ):
+        source_ids = sorted(set(evidence.get("evidence_source_ids") or []))
+        card_row["source_ids"] = source_ids
+        card_row["source_count"] = len(source_ids)
+    return card_row
+
+
 def _card(row: dict) -> dict:
     translated = row.get("cached_title_ru") or row.get("title_ru")
     title = str(translated or row["title"]).strip()
+    translation_pending = not bool(translated) and not bool(re.search(r"[А-Яа-яЁё]", title))
+    if translation_pending:
+        title = f"Переводится: {title}"
     insight = _SPACE.sub(" ", _TAGS.sub(" ", str(row.get("summary") or ""))).strip()
     source_excerpt = _SPACE.sub(" ", _TAGS.sub(" ", str(row.get("post_content") or ""))).strip()
     if insight and not _GENERIC_COUNTS.fullmatch(insight):
@@ -114,17 +198,19 @@ def _card(row: dict) -> dict:
         "workspace": row["workspace"],
         "kind": row["kind"],
         "title": title,
-        "translation_pending": not bool(translated) and not bool(re.search(r"[А-Яа-яЁё]", title)),
+        "translation_pending": translation_pending,
         "summary": summary,
         "stage": row["stage"],
         "doc_count": int(row["doc_count"] or 0),
         "source_count": int(row["source_count"] or 0),
         "evidence_count": int(row["evidence_count"] or 0),
         "first_detected_ts": _epoch(row.get("created_at")),
-        "first_evidence_ts": _epoch(row.get("first_evidence_at")),
-        "last_evidence_ts": _epoch(row.get("last_evidence_at")),
+        "first_evidence_ts": _epoch(row.get("first_original_at") or row.get("first_evidence_at")),
+        "last_evidence_ts": _epoch(row.get("last_original_at") or row.get("last_evidence_at")),
         "source_name": row.get("source_name"),
         "source_url": row.get("source_url"),
+        "source_ids": row.get("source_ids"),
+        "merged_entity_ids": row.get("merged_entity_ids", [str(row["id"])]),
     }
 
 
@@ -134,17 +220,23 @@ async def get_display_feed(req: DisplayFeedRequest) -> dict:
     params = _params(req)
     async with AsyncSession(get_engine()) as session:
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-        count_result = await session.execute(
+        candidates_result = await session.execute(
             text(f"""{_SNAPSHOT}
-                SELECT COUNT(*) AS total,
-                       md5(COALESCE(string_agg(row_to_json(snapshot)::text, E'\\n'
-                           ORDER BY kind, id), '')) AS source_revision
-                FROM snapshot
+                SELECT * FROM snapshot ORDER BY workspace, kind, id
             """), params
         )
-        metadata = count_result.mappings().one()
-        total = int(metadata["total"])
-        source_revision = metadata["source_revision"]
+        candidates = _deduplicate_candidates(
+            [dict(row) for row in candidates_result.mappings().all()]
+        )
+        candidates.sort(key=lambda row: (
+            _STAGE_ORDER[row["stage"]], -int(row["doc_count"]),
+            -int(row["source_count"]), row["kind"], row["id"],
+        ))
+        total = len(candidates)
+        source_revision = hashlib.md5(
+            json.dumps(candidates, sort_keys=True, default=str, ensure_ascii=False).encode(),
+            usedforsecurity=False,
+        ).hexdigest()
         if not total or req.offset >= total:
             return {
                 "cards": [],
@@ -154,23 +246,27 @@ async def get_display_feed(req: DisplayFeedRequest) -> dict:
                 "next_offset": None,
                 "ts": int(now.timestamp()),
             }
-        result = await session.execute(
-            text(f"""
-                {_SNAPSHOT}, page AS (
-                    SELECT * FROM snapshot
-                    ORDER BY CASE stage WHEN 'urgent' THEN 0 WHEN 'stable' THEN 1
-                                       WHEN 'emerging' THEN 2 ELSE 3 END,
-                             doc_count DESC, source_count DESC, kind, id
-                    LIMIT :limit OFFSET :offset
+        page = candidates[req.offset : req.offset + req.limit]
+        evidence_rows = await session.execute(
+            text("""
+                WITH page AS (
+                    SELECT * FROM jsonb_to_recordset(CAST(:page AS jsonb))
+                      AS rows(idx integer, workspace text, doc_ids jsonb)
                 )
-                SELECT page.*,
+                SELECT page.idx,
                        jsonb_array_length(COALESCE(page.doc_ids, '[]'::jsonb)) AS evidence_count,
+                       evidence.matched_doc_count, evidence.attributed_doc_count,
+                       evidence.evidence_source_ids,
                        evidence.first_evidence_at, evidence.last_evidence_at,
                        evidence.source_name, evidence.source_url, evidence.post_content
                 FROM page
                 LEFT JOIN LATERAL (
                     SELECT MIN(COALESCE(p.published_at, p.created_at)) AS first_evidence_at,
                            MAX(COALESCE(p.published_at, p.created_at)) AS last_evidence_at,
+                           COUNT(DISTINCT p.id) AS matched_doc_count,
+                           COUNT(s.id) AS attributed_doc_count,
+                           ARRAY_AGG(DISTINCT s.id) FILTER (WHERE s.id IS NOT NULL)
+                             AS evidence_source_ids,
                            (ARRAY_AGG(s.name ORDER BY
                              COALESCE(p.published_at, p.created_at) DESC))[1] AS source_name,
                            (ARRAY_AGG(COALESCE(
@@ -191,13 +287,15 @@ async def get_display_feed(req: DisplayFeedRequest) -> dict:
                     JOIN posts p ON p.id = doc.id AND p.workspace_id = page.workspace
                     LEFT JOIN sources s ON s.id = p.source_id AND s.workspace_id = page.workspace
                 ) evidence ON TRUE
-                ORDER BY CASE page.stage WHEN 'urgent' THEN 0 WHEN 'stable' THEN 1
-                                         WHEN 'emerging' THEN 2 ELSE 3 END,
-                         page.doc_count DESC, page.source_count DESC, page.kind, page.id
+                ORDER BY page.idx
             """),
-            params,
+            {"page": json.dumps([
+                {"idx": i, "workspace": row["workspace"], "doc_ids": row["doc_ids"]}
+                for i, row in enumerate(page)
+            ])},
         )
-        cards = [_card(dict(row)) for row in result.mappings().all()]
+        evidence = {row["idx"]: dict(row) for row in evidence_rows.mappings().all()}
+        cards = [_card(_attach_evidence(row, evidence[i])) for i, row in enumerate(page)]
     next_offset = req.offset + len(cards)
     return {
         "cards": cards,

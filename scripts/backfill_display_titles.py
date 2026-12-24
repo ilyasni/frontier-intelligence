@@ -20,18 +20,20 @@ _CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 _WORKSPACES = ["design", "ai_trends", "auto_hmi"]
 _PENDING = """
     WITH active AS (
-        SELECT 'trend' AS kind, workspace_id, id, title FROM trend_clusters
+        SELECT 'trend' AS kind, workspace_id, id, title, created_at FROM trend_clusters
         WHERE workspace_id = ANY(:workspaces) AND pipeline = 'stable' AND signal_stage = 'stable'
         UNION ALL
-        SELECT 'emerging' AS kind, workspace_id, id, title FROM emerging_signals
+        SELECT 'emerging' AS kind, workspace_id, id, title, created_at FROM emerging_signals
         WHERE workspace_id = ANY(:workspaces) AND signal_stage IN ('stable', 'emerging', 'weak')
     )
     SELECT a.kind, a.workspace_id, a.id, a.title FROM active a
     LEFT JOIN display_title_translations c
       ON c.workspace_id = a.workspace_id AND c.kind = a.kind AND c.entity_id = a.id AND c.source_title = a.title
     WHERE c.entity_id IS NULL OR c.source_title <> a.title
-       OR (c.title_ru IS NULL AND c.attempted_at < NOW() - INTERVAL '1 hour')
-    ORDER BY a.kind, a.id
+       OR (c.title_ru IS NULL AND (:retry_failed OR c.attempted_at < NOW() - INTERVAL '1 hour'))
+    ORDER BY CASE WHEN a.title ~ '[А-Яа-яЁё]' THEN 1 ELSE 0 END,
+             CASE WHEN c.entity_id IS NULL THEN 0 ELSE 1 END,
+             a.created_at DESC NULLS LAST, a.kind, a.id
     LIMIT :limit
 """
 
@@ -49,12 +51,12 @@ def _completed_translation(response) -> str | None:
     return _clean_translation(response.content)
 
 
-async def backfill(limit: int = 20) -> tuple[int, int]:
+async def backfill(limit: int = 20, *, retry_failed: bool = False) -> tuple[int, int]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     async with AsyncSession(get_engine()) as session:
         rows = (
-            (await session.execute(text(_PENDING), {"workspaces": _WORKSPACES, "limit": limit}))
+            (await session.execute(text(_PENDING), {"workspaces": _WORKSPACES, "limit": limit, "retry_failed": retry_failed}))
             .mappings()
             .all()
         )
@@ -127,8 +129,9 @@ async def _save_translation(row: dict, title_ru: str | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--retry-failed", action="store_true")
     args = parser.parse_args()
-    completed, failed = asyncio.run(backfill(args.limit))
+    completed, failed = asyncio.run(backfill(args.limit, retry_failed=args.retry_failed))
     print(f"completed={completed} failed={failed}")
 
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh verified Frontier claims hourly
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=3min
+Unit=frontier-claim-discovery.service
+
+[Install]
+WantedBy=timers.target

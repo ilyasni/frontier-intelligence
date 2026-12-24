@@ -50,6 +50,23 @@ def _point_id(doc_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, doc_id))
 
 
+async def test_claim_lookup_filters_workspace_and_ids_in_the_same_query(monkeypatch):
+    from unittest.mock import AsyncMock
+    from importlib import import_module
+    models = import_module("qdrant_client.models")
+
+    for name in ("FieldCondition", "MatchValue", "Filter"):
+        monkeypatch.setattr(qdrant_module, name, SimpleNamespace)
+    monkeypatch.setattr(models, "HasIdCondition", SimpleNamespace, raising=False)
+    fake = _RecordingQdrant()
+    fake.scroll = AsyncMock(return_value=([], None))
+    await _client(fake).fetch_documents(["doc"], workspace_id="design")
+    workspace, ids = fake.scroll.await_args.kwargs["scroll_filter"].must
+    assert (workspace.key, workspace.match.value) == ("workspace_id", "design")
+    assert ids.has_id == [_point_id("doc")]
+    assert not fake.batches
+
+
 async def test_fetch_documents_splits_into_bounded_chunks() -> None:
     fake = _RecordingQdrant()
     doc_ids = [f"doc-{index}" for index in range(1300)]

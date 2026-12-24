@@ -1,0 +1,10 @@
+[Unit]
+Description=Recalculate accepted research lifecycle hourly
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1h
+Unit=frontier-claim-lifecycle.service
+
+[Install]
+WantedBy=timers.target
