@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from shared.config import get_settings
+from shared.wormsoft_http import CapacityWait
 from shared.sqlalchemy_pool import ASYNC_ENGINE_POOL_KWARGS
 from shared.events.posts_vision_v1 import PostVisionEvent
 from shared.reindex import STREAM_POSTS_REINDEX, build_post_reindex_event
@@ -379,10 +380,20 @@ class VisionTask:
                 result["vision_skip_reason"] = skip_reason
             else:
                 try:
-                    vision_response = await self.gigachat.vision(
-                        image_bytes,
-                        quality_tier=event.quality_tier,
-                    )
+                    # Пока запрос не отправлен, ждём на текущем изображении.
+                    # Предыдущие ответы остаются в items, событие остаётся в PEL.
+                    delay = 2
+                    while True:
+                        try:
+                            vision_response = await self.gigachat.vision(
+                                image_bytes,
+                                quality_tier=event.quality_tier,
+                            )
+                            break
+                        except CapacityWait:
+                            logger.info("vision_capacity_deferred wait_s=%d", delay)
+                            await asyncio.sleep(delay)
+                            delay = min(30, delay * 2)
                     if isinstance(vision_response, dict):
                         result = vision_response
                     else:

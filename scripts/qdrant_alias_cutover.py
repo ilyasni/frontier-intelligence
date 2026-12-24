@@ -260,6 +260,7 @@ async def qdrant_alias_swap(
     client = AsyncQdrantClient(url=settings.qdrant_url, timeout=30)
     try:
         swapped: dict[str, Any] = {}
+        all_operations = []
         for kind in kinds:
             state = selected[kind]
             alias_name = str(state["alias_name"] or "")
@@ -282,13 +283,15 @@ async def qdrant_alias_swap(
                     "target_collection": state["target_collection"],
                 }
                 continue
-            await client.update_collection_aliases(change_aliases_operations=operations)
+            all_operations.extend(operations)
             swapped[kind] = {
                 "swapped": True,
                 "alias_name": alias_name,
                 "target_collection": state["target_collection"],
                 "forced": force,
             }
+        if all_operations:
+            await client.update_collection_aliases(change_aliases_operations=all_operations)
         return {
             "requested_kinds": kinds,
             "swapped": swapped,

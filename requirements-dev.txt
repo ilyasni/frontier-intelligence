@@ -28,9 +28,15 @@ PySocks==1.7.1
 socksio==1.0.0
 apscheduler==3.10.4
 feedparser==6.0.11
+pypdf==7.2.0
 beautifulsoup4==4.12.3
 lxml==5.2.2
 croniter>=1.3.8
+
+# Юнит-тесты краулера используют API Playwright без загрузки браузера.
+aiohttp>=3.9
+playwright==1.66.1
+structlog>=24.0
 
 # --- test tooling ---
 pytest==8.3.4

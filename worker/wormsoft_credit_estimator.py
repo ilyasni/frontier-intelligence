@@ -101,6 +101,10 @@ DEFAULT_WORMSOFT_CREDIT_RATES: Mapping[str, WormsoftCreditRates] = MappingProxyT
         "wormsoft/code/high": _rates(0.08, 3.0, 0.03),
         "wormsoft/vision/medium": _rates(0.035, 1.1, 0.002),
         "deepseek-ai/deepseek-v4-pro": _rates(1.2, 4.0, 0.45),
+        # Прямой id для обогащения (пин вместо алиаса agent/medium, 2026-09-30): публичный прайс
+        # /api/public/pricing на 2026-09-30. Без строки guard отклоняет каждый вызов как
+        # wormsoft_credit_pricing_unknown, и весь трафик молча уходит на polza.
+        "google/gemma4:31b": _rates(0.06, 0.2, 0.004),
     }
 )
 
@@ -136,8 +140,9 @@ class WormsoftCreditEstimator:
         *,
         rates_by_model: Mapping[str, RateConfig] | None = None,
         model_aliases: Mapping[str, str] | None = None,
+        include_defaults: bool = True,
     ) -> None:
-        rates = dict(DEFAULT_WORMSOFT_CREDIT_RATES)
+        rates = dict(DEFAULT_WORMSOFT_CREDIT_RATES) if include_defaults else {}
         for model, config in (rates_by_model or {}).items():
             normalized = _normalize_model(model)
             if not normalized:

@@ -8,11 +8,13 @@ from pydantic import BaseModel, Field, field_validator
 RUNTIME_LLM_ROUTING_REDIS_KEY = "frontier:runtime:llm_routing"
 RUNTIME_LLM_ROUTING_DB_KEY = "llm_routing_v1"
 
+PROVIDER_CLOUDRU = "cloudru"
 PROVIDER_GIGACHAT = "gigachat"
 PROVIDER_WORMSOFT = "wormsoft"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_POLZA = "polza"
 LLM_PROVIDERS = (
+    PROVIDER_CLOUDRU,
     PROVIDER_GIGACHAT,
     PROVIDER_WORMSOFT,
     PROVIDER_OPENROUTER,

@@ -240,3 +240,38 @@ async def test_vision_task_cleanup_dead_consumers_removes_idle_zero_pending_only
         "vision_workers",
         "vision-dead",
     )
+
+
+async def test_capacity_wait_retries_only_current_image(monkeypatch):
+    from shared.wormsoft_http import CapacityWait
+
+    task = VisionTask.__new__(VisionTask)
+    task.settings = SimpleNamespace(paddleocr_url="http://unused")
+    task.redis = SimpleNamespace(xack=AsyncMock(), xadd=AsyncMock())
+    task.gigachat = SimpleNamespace(vision=AsyncMock(side_effect=[
+        {"labels": ["first"]}, CapacityWait("reserved"), {"labels": ["second"]},
+    ]))
+    images = [b"\xff\xd8\xffimage-a", b"\xff\xd8\xffimage-b"]
+    task._download_from_s3 = AsyncMock(side_effect=images.copy())
+    task._upsert_media_object = AsyncMock()
+    task._save_enrichment = AsyncMock()
+    task._update_vision_status = AsyncMock()
+    task._update_media_group_vision = AsyncMock()
+
+    async def waiting(delay):
+        assert delay > 0
+        task.redis.xack.assert_not_awaited()
+        task._save_enrichment.assert_not_awaited()
+        task._update_vision_status.assert_not_awaited()
+
+    sleep = AsyncMock(side_effect=waiting)
+    monkeypatch.setattr("worker.tasks.vision_task.asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr("worker.tasks.vision_task.paddle_ocr_upload", AsyncMock(return_value=""))
+    await task.process_event("1-0", {
+        "post_id": "post-1", "workspace_id": "disruption", "source_id": "aiwizards",
+        "grouped_id": "", "media_s3_keys": ["media/1.jpg", "media/2.jpg"],
+    })
+    sleep.assert_awaited_once()
+    assert [a.args[0] for a in task.gigachat.vision.await_args_list] == images + [images[1]]
+    assert [i["labels"] for i in task._save_enrichment.await_args.args[2]["items"]] == [["first"], ["second"]]
+    task.redis.xack.assert_awaited_once()

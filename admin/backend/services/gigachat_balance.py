@@ -326,7 +326,8 @@ async def _notify_low_balance_if_needed(
             return
 
         lines = [
-            "Frontier alert: low GigaChat token balance",
+            "GigaChat: остаток токенов ниже порога.",
+            "Что делать: проверьте остаток по моделям и отложите необязательные задания до пополнения.",
             f"threshold: {settings.gigachat_balance_alert_threshold}",
         ]
         lines.extend(

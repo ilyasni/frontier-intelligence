@@ -104,15 +104,16 @@ export default {
         <!-- colgroup обязателен при table-layout: fixed: без него браузер делит ширину
                  поровну, и колонка-идентификатор обрезается многоточием наравне со
                  столбцом из одной галочки. Ширины подобраны по содержимому. -->
-        <colgroup><col style="width:30%"><col style="width:26%"><col style="width:14%"><col style="width:14%"><col style="width:16%"></colgroup>
-          <thead><tr><th>Stream</th><th>Group</th><th class="num">Lag</th><th class="num">Pending</th><th class="num">Oldest pending</th></tr></thead>
+        <colgroup><col style="width:27%"><col style="width:23%"><col style="width:9%"><col style="width:11%"><col style="width:15%"><col style="width:15%"></colgroup>
+          <thead><tr><th>Stream</th><th>Group</th><th class="num">Lag</th><th class="num">Pending</th><th class="num" title="С публикации старейшего задания">Возраст</th><th class="num" title="Максимальное время с выдачи или перехвата задания">У consumer</th></tr></thead>
           <tbody>
             <tr v-for="(s, i) in streamRows()" :key="i">
               <td class="mono ellip" :title="s.stream">{{ s.stream || '—' }}</td>
               <td class="mono ellip" :title="s.group">{{ s.group || '—' }}</td>
               <td class="num">{{ fmtCompact(s.lag || 0) }}</td>
               <td class="num">{{ fmtCompact(s.pending || 0) }}</td>
-              <td class="num">{{ Math.round(Number(s.oldest_pending_age_seconds || 0)) }}с</td>
+              <td class="num">{{ s.oldest_pending_age_seconds == null ? '—' : Math.round(s.oldest_pending_age_seconds) + 'с' }}</td>
+              <td class="num">{{ s.max_pending_idle_seconds == null ? '—' : Math.round(s.max_pending_idle_seconds) + 'с' }}</td>
             </tr>
           </tbody>
         </table>

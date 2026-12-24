@@ -105,18 +105,26 @@ CREATE TABLE IF NOT EXISTS indexing_status (
     retry_count INTEGER DEFAULT 0,
     error_message TEXT,
     qdrant_point_id TEXT,
+    last_processed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_indexing_embedding_status ON indexing_status(embedding_status);
 CREATE INDEX IF NOT EXISTS idx_indexing_retry ON indexing_status(retry_count) WHERE retry_count > 0;
+CREATE INDEX IF NOT EXISTS idx_indexing_last_processed ON indexing_status(last_processed_at) WHERE last_processed_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS dashboard_metric_epoch (
+    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id = TRUE),
+    enabled_at TIMESTAMPTZ
+);
+INSERT INTO dashboard_metric_epoch (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS trend_clusters (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     cluster_key TEXT NOT NULL,
-    pipeline TEXT NOT NULL CHECK (pipeline IN ('reactive', 'stable')),
+    pipeline TEXT NOT NULL CHECK (pipeline IN ('reactive', 'stable', 'retracted')),
     title TEXT NOT NULL,
     title_ru TEXT,
     insight TEXT,
@@ -247,6 +255,16 @@ CREATE TABLE IF NOT EXISTS emerging_signals (
 
 CREATE INDEX IF NOT EXISTS idx_emerging_signals_workspace ON emerging_signals(workspace_id, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emerging_signals_stage ON emerging_signals(workspace_id, signal_stage, signal_score DESC);
+
+CREATE TABLE IF NOT EXISTS display_title_translations (
+    kind TEXT NOT NULL CHECK (kind IN ('trend', 'emerging')),
+    entity_id TEXT NOT NULL,
+    source_title TEXT NOT NULL,
+    title_ru TEXT,
+    attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    translated_at TIMESTAMPTZ,
+    PRIMARY KEY (kind, entity_id)
+);
 
 CREATE TABLE IF NOT EXISTS signal_time_series (
     id TEXT PRIMARY KEY,

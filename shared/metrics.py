@@ -182,6 +182,27 @@ try:
             "kind",
         ],
     )
+    WORMSOFT_ACCOUNT_RATIO = Gauge(
+        "frontier_wormsoft_account_utilization_ratio", "Used fraction of the current subscription cycle.", ["service"],
+    )
+    WORMSOFT_ACCOUNT_OBSERVED = Gauge(
+        "frontier_wormsoft_account_observed_timestamp_seconds", "Last valid subscription balance.", ["service"],
+    )
+    WORMSOFT_ACCOUNT_RESET = Gauge(
+        "frontier_wormsoft_account_reset_timestamp_seconds", "Subscription reset, zero for lazy reset.", ["service"],
+    )
+    WORMSOFT_RESERVATION_COUNT = Gauge(
+        "frontier_wormsoft_reservation_count", "Open credit holds and overdue attempts without holds across clients.", ["state"],
+    )
+    WORMSOFT_RESERVATION_CREDITS = Gauge(
+        "frontier_wormsoft_reservation_credits", "Reserved credits excluding settled holds.", ["state"],
+    )
+    WORMSOFT_RESERVATION_OBSERVED = Gauge(
+        "frontier_wormsoft_reservation_observed_timestamp_seconds", "Last successful Redis hold snapshot.",
+    )
+    WORMSOFT_ACCOUNT_REMAINING = Gauge(
+        "frontier_wormsoft_account_remaining_credits", "Subscription credits remaining, excluding boosts.", ["service"],
+    )
     WORMSOFT_CREDIT_WINDOW_USAGE = Gauge(
         "frontier_wormsoft_credit_window_usage",
         "Pricing-weighted Wormsoft credits in the configured trailing window.",
@@ -472,6 +493,11 @@ try:
         "Age of the oldest pending Redis stream message in seconds.",
         ["service", "stream", "group"],
     )
+    REDIS_STREAM_MAX_PENDING_IDLE_SECONDS = Gauge(
+        "frontier_redis_stream_max_pending_idle_seconds",
+        "Maximum seconds since last delivery or claim among pending Redis entries.",
+        ["service", "stream", "group"],
+    )
     REDIS_STREAM_CONSUMER_PENDING = Gauge(
         "frontier_redis_stream_consumer_pending",
         "Redis stream pending count per consumer.",
@@ -488,6 +514,11 @@ try:
     REDIS_DLQ_LENGTH = Gauge(
         "frontier_redis_dlq_length",
         "Length of a dead-letter stream; zero is published explicitly for a missing key.",
+        ["service", "stream"],
+    )
+    REDIS_DLQ_LATEST_ENTRY_TIMESTAMP_SECONDS = Gauge(
+        "frontier_redis_dlq_latest_entry_timestamp_seconds",
+        "Timestamp of the last DLQ XADD, read from Redis stream metadata only; zero for an empty stream.",
         ["service", "stream"],
     )
     # Число consumer-групп у стрима. Ноль при растущем entries-added — продюсер,
@@ -534,6 +565,10 @@ except Exception:  # pragma: no cover - fallback for environments without depend
     LLM_FALLBACKS_TOTAL = None
     LLM_THROTTLE_EVENTS_TOTAL = None
     WORMSOFT_CREDITS_ESTIMATED_TOTAL = None
+    WORMSOFT_ACCOUNT_RATIO = WORMSOFT_ACCOUNT_OBSERVED = None
+    WORMSOFT_RESERVATION_COUNT = WORMSOFT_RESERVATION_CREDITS = None
+    WORMSOFT_RESERVATION_OBSERVED = None
+    WORMSOFT_ACCOUNT_RESET = WORMSOFT_ACCOUNT_REMAINING = None
     WORMSOFT_CREDIT_WINDOW_USAGE = None
     WORMSOFT_CREDIT_WINDOW_LIMIT = None
     WORMSOFT_CREDIT_UTILIZATION_RATIO = None
@@ -592,9 +627,11 @@ except Exception:  # pragma: no cover - fallback for environments without depend
     REDIS_STREAM_LAG = None
     REDIS_STREAM_PENDING = None
     REDIS_STREAM_OLDEST_PENDING_AGE_SECONDS = None
+    REDIS_STREAM_MAX_PENDING_IDLE_SECONDS = None
     REDIS_STREAM_CONSUMER_PENDING = None
     REDIS_STREAM_CONSUMER_IDLE_SECONDS = None
     REDIS_DLQ_LENGTH = None
+    REDIS_DLQ_LATEST_ENTRY_TIMESTAMP_SECONDS = None
     REDIS_STREAM_GROUPS = None
     REDIS_STREAM_ENTRIES_ADDED = None
     REDIS_STREAM_DELIVERY_GAP = None
@@ -841,6 +878,19 @@ def note_wormsoft_credit_estimate(
         ("total", total_credits),
     ):
         WORMSOFT_CREDITS_ESTIMATED_TOTAL.labels(**labels, kind=kind).inc(float(value))
+
+
+def set_wormsoft_account(service: str, account: dict, limit: float) -> None:
+    if WORMSOFT_ACCOUNT_RATIO is None or not account.get("observed_at"):
+        return
+    observed = WORMSOFT_ACCOUNT_OBSERVED.labels(service=service)
+    if observed._value.get() > account["observed_at"]:
+        return
+    remaining = account["subscriptionLimit"]
+    WORMSOFT_ACCOUNT_RATIO.labels(service=service).set(max(0.0, 1 - remaining / limit))
+    WORMSOFT_ACCOUNT_RESET.labels(service=service).set(account["subscriptionLimitResetAt"])
+    WORMSOFT_ACCOUNT_REMAINING.labels(service=service).set(remaining)
+    observed.set(account["observed_at"])
 
 
 def set_wormsoft_credit_window(
@@ -1218,9 +1268,11 @@ def set_redis_stream_metrics(service: str, snapshot: dict) -> None:
         REDIS_STREAM_LAG,
         REDIS_STREAM_PENDING,
         REDIS_STREAM_OLDEST_PENDING_AGE_SECONDS,
+        REDIS_STREAM_MAX_PENDING_IDLE_SECONDS,
         REDIS_STREAM_CONSUMER_PENDING,
         REDIS_STREAM_CONSUMER_IDLE_SECONDS,
         REDIS_DLQ_LENGTH,
+        REDIS_DLQ_LATEST_ENTRY_TIMESTAMP_SECONDS,
         REDIS_STREAM_GROUPS,
         REDIS_STREAM_ENTRIES_ADDED,
         REDIS_STREAM_DELIVERY_GAP,
@@ -1237,11 +1289,13 @@ def set_redis_stream_metrics(service: str, snapshot: dict) -> None:
         REDIS_STREAM_PENDING.labels(service=service, stream=stream, group=group).set(
             int(stream_item.get("pending") or 0)
         )
-        REDIS_STREAM_OLDEST_PENDING_AGE_SECONDS.labels(
-            service=service,
-            stream=stream,
-            group=group,
-        ).set(float(stream_item.get("oldest_pending_age_seconds") or 0.0))
+        for field, gauge in (
+            ("oldest_pending_age_seconds", REDIS_STREAM_OLDEST_PENDING_AGE_SECONDS),
+            ("max_pending_idle_seconds", REDIS_STREAM_MAX_PENDING_IDLE_SECONDS),
+        ):
+            value = stream_item.get(field)
+            if value is not None:
+                gauge.labels(service=service, stream=stream, group=group).set(float(value))
         for consumer in stream_item.get("consumers", []):
             consumer_name = str(consumer.get("name") or "")
             labels = {
@@ -1263,6 +1317,9 @@ def set_redis_stream_metrics(service: str, snapshot: dict) -> None:
             continue
         REDIS_DLQ_LENGTH.labels(service=service, stream=stream).set(
             int(dlq_item.get("length") or 0)
+        )
+        REDIS_DLQ_LATEST_ENTRY_TIMESTAMP_SECONDS.labels(service=service, stream=stream).set(
+            float(dlq_item.get("latest_entry_timestamp_seconds") or 0.0)
         )
 
     # Здоровье стримов: осиротевший продюсер и потеря при тримминге. Обе величины

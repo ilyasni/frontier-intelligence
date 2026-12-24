@@ -21,6 +21,10 @@ class EmbeddingModelSpec:
 
 
 EMBEDDING_MODEL_SPECS: dict[str, EmbeddingModelSpec] = {
+    "ai-sage/Giga-Embeddings-instruct-480M": EmbeddingModelSpec(
+        model="ai-sage/Giga-Embeddings-instruct-480M", dim=1024, context_tokens=8192,
+        tier="advanced", query_prefix="Instruct: Given a search query, retrieve relevant passages about technology, research, products and design.\nQuery: ",
+    ),
     "Embeddings": EmbeddingModelSpec(
         model="Embeddings",
         dim=1024,

@@ -75,3 +75,29 @@ def test_alias_swap_operations_delete_then_create_on_cutover(monkeypatch) -> Non
     )
 
     assert [item["op"] for item in operations] == ["delete", "create"]
+
+
+import pytest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+@pytest.mark.asyncio
+async def test_all_aliases_swap_in_one_atomic_request(monkeypatch):
+    status={kind:{"alias_name":kind+"_active","alias_target":kind+"_old","target_collection":kind+"_new","preflight_errors":[]} for kind in ("documents","trends")}
+    monkeypatch.setattr(cutover,"qdrant_alias_status",AsyncMock(return_value=status))
+    client=AsyncMock()
+    monkeypatch.setattr(cutover,"AsyncQdrantClient",lambda **kwargs:client)
+    await cutover.qdrant_alias_swap(SimpleNamespace(qdrant_url="unused"),kinds=["documents","trends"])
+    client.update_collection_aliases.assert_awaited_once()
+    assert len(client.update_collection_aliases.call_args.kwargs["change_aliases_operations"])==4
+
+@pytest.mark.asyncio
+async def test_bad_second_target_prevents_first_alias_swap(monkeypatch):
+    status={kind:{"alias_name":kind+"_active","alias_target":kind+"_old","target_collection":kind+"_new","preflight_errors":[]} for kind in ("documents","trends")}
+    status["trends"]["preflight_errors"]=["target_dimension_mismatch"]
+    monkeypatch.setattr(cutover,"qdrant_alias_status",AsyncMock(return_value=status))
+    client=AsyncMock()
+    monkeypatch.setattr(cutover,"AsyncQdrantClient",lambda **kwargs:client)
+    with pytest.raises(RuntimeError):
+        await cutover.qdrant_alias_swap(SimpleNamespace(qdrant_url="unused"),kinds=["documents","trends"])
+    client.update_collection_aliases.assert_not_awaited()

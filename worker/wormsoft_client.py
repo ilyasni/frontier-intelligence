@@ -20,6 +20,7 @@ from openai import (
 )
 
 from shared.config import get_settings
+from shared.wormsoft_http import CapacityWait, http_slot
 from shared.llm_control_plane import (
     ERROR_AUTH,
     ERROR_BAD_REQUEST,
@@ -28,13 +29,18 @@ from shared.llm_control_plane import (
     ERROR_PROVIDER_UNAVAILABLE,
     ERROR_QUOTA_EXHAUSTED,
     ERROR_RATE_LIMITED,
-    ERROR_TIMEOUT,
     ERROR_THROTTLED_LOCAL,
+    ERROR_TIMEOUT,
     ERROR_UNKNOWN,
     ERROR_UPSTREAM_5XX,
     ProviderError,
 )
-from shared.metrics import note_llm_request, note_llm_throttle_event, note_llm_usage, note_rate_limit_event
+from shared.metrics import (
+    note_llm_request,
+    note_llm_throttle_event,
+    note_llm_usage,
+    note_rate_limit_event,
+)
 from worker.gigachat_client import VISION_PROMPT, _parse_vision_payload
 from worker.llm_types import GigaChatResponse, usage_from_openai_response
 from worker.openrouter_client import _detect_image_mime
@@ -98,7 +104,7 @@ class WormsoftTextClient:
         )
         self._min_request_interval_s = (
             0.0
-            if bool(getattr(settings, "wormsoft_shared_guard_enabled", False))
+            if bool(getattr(settings, "wormsoft_shared_guard_enabled", False) or getattr(settings, "wormsoft_runtime_profile_enabled", False))
             else max(
                 0.0,
                 float(int(getattr(settings, "wormsoft_min_request_interval_ms", 2000) or 2000))
@@ -157,7 +163,7 @@ class WormsoftTextClient:
                 if wait_for > 0:
                     await asyncio.sleep(wait_for)
                 self._last_request_started_at = time.monotonic()
-        except Exception:
+        except BaseException:
             self._request_sem.release()
             raise
 
@@ -227,6 +233,35 @@ class WormsoftTextClient:
             retryable=retryable,
         )
 
+    async def _create_accounted(self, accounting, **kwargs):
+        profile = getattr(accounting, "profile", None)
+        if profile is None or profile.http_limits is None:
+            return await self._send_accounted(accounting, **kwargs)
+        async with http_slot(accounting.redis, profile, lease_seconds=300, wait_seconds=3):
+            accounting.check_freshness()
+            return await self._send_accounted(accounting, **kwargs)
+
+    async def _send_accounted(self, accounting, **kwargs):
+        if accounting is not None:
+            if getattr(accounting, "profile", None) is not None:
+                await accounting.begin(messages=kwargs["messages"], max_tokens=kwargs["max_tokens"])
+            else:
+                await accounting.begin()
+        try:
+            raw = await self._client.chat.completions.with_raw_response.create(**kwargs)
+            response = raw.parse()
+            if accounting is not None:
+                await accounting.settle(response)
+        except BaseException as exc:
+            if accounting is not None:
+                await accounting.finish_failure(exc)
+            raise
+        try:
+            await self._guard.record_success()
+        except Exception:
+            logger.warning("wormsoft_guard_record_success_failed")
+        return response
+
     async def _chat_once(
         self,
         *,
@@ -234,21 +269,23 @@ class WormsoftTextClient:
         user: str,
         model: str,
         max_tokens: int,
+        accounting=None,
     ) -> Any:
-        allowed, guard_reason = await self._guard.reserve_slot()
-        if not allowed:
-            category, retryable = self._guard_reason_to_error(guard_reason)
-            note_llm_throttle_event(self._service_name, "wormsoft", guard_reason)
-            raise WormsoftTextError(
-                f"wormsoft_guard_blocked: {guard_reason}",
-                reason=guard_reason,
-                category=category,
-                retryable=retryable,
-            )
-
         await self._acquire_request_slot()
         try:
-            raw = await self._client.chat.completions.with_raw_response.create(
+            allowed, guard_reason = await self._guard.reserve_slot()
+            if not allowed:
+                category, retryable = self._guard_reason_to_error(guard_reason)
+                note_llm_throttle_event(self._service_name, "wormsoft", guard_reason)
+                raise WormsoftTextError(
+                    f"wormsoft_guard_blocked: {guard_reason}",
+                    reason=guard_reason,
+                    category=category,
+                    retryable=retryable,
+                )
+            if accounting is not None:
+                await accounting.prepare()
+            return await self._create_accounted(accounting,
                 model=model,
                 messages=[
                     {"role": "system", "content": system},
@@ -257,8 +294,6 @@ class WormsoftTextClient:
                 temperature=0.1,
                 max_tokens=max_tokens,
             )
-            await self._guard.record_success()
-            return raw.parse()
         finally:
             self._release_request_slot()
 
@@ -269,23 +304,25 @@ class WormsoftTextClient:
         image_bytes: bytes,
         model: str,
         max_tokens: int,
+        accounting=None,
     ) -> Any:
-        allowed, guard_reason = await self._guard.reserve_slot()
-        if not allowed:
-            category, retryable = self._guard_reason_to_error(guard_reason)
-            note_llm_throttle_event(self._service_name, "wormsoft", guard_reason)
-            raise WormsoftTextError(
-                f"wormsoft_guard_blocked: {guard_reason}",
-                reason=guard_reason,
-                category=category,
-                retryable=retryable,
-            )
-
         mime = _detect_image_mime(image_bytes)
         b64 = base64.b64encode(image_bytes).decode("ascii")
         await self._acquire_request_slot()
         try:
-            raw = await self._client.chat.completions.with_raw_response.create(
+            allowed, guard_reason = await self._guard.reserve_slot()
+            if not allowed:
+                category, retryable = self._guard_reason_to_error(guard_reason)
+                note_llm_throttle_event(self._service_name, "wormsoft", guard_reason)
+                raise WormsoftTextError(
+                    f"wormsoft_guard_blocked: {guard_reason}",
+                    reason=guard_reason,
+                    category=category,
+                    retryable=retryable,
+                )
+            if accounting is not None:
+                await accounting.prepare()
+            return await self._create_accounted(accounting,
                 model=model,
                 messages=[
                     {
@@ -302,8 +339,6 @@ class WormsoftTextClient:
                 temperature=0.1,
                 max_tokens=max_tokens,
             )
-            await self._guard.record_success()
-            return raw.parse()
         finally:
             self._release_request_slot()
 
@@ -314,17 +349,21 @@ class WormsoftTextClient:
         image_bytes: bytes,
         model: str,
         max_tokens: int,
+        accounting=None,
     ) -> Any:
-        max_retries = max(0, min(2, int(self._settings.wormsoft_max_retries or 0)))
+        max_retries = 0 if getattr(self._settings, "wormsoft_runtime_profile_enabled", False) else max(0, min(2, int(self._settings.wormsoft_max_retries or 0)))
         last_error: WormsoftTextError | None = None
         for attempt in range(max_retries + 1):
             try:
                 return await self._vision_once(
+                    accounting=accounting,
                     prompt=prompt,
                     image_bytes=image_bytes,
                     model=model,
                     max_tokens=max_tokens,
                 )
+            except CapacityWait:
+                raise
             except WormsoftTextError as exc:
                 last_error = exc
             except Exception as exc:
@@ -349,17 +388,21 @@ class WormsoftTextClient:
         user: str,
         model: str,
         max_tokens: int,
+        accounting=None,
     ) -> Any:
-        max_retries = max(0, min(2, int(self._settings.wormsoft_max_retries or 0)))
+        max_retries = 0 if getattr(self._settings, "wormsoft_runtime_profile_enabled", False) else max(0, min(2, int(self._settings.wormsoft_max_retries or 0)))
         last_error: WormsoftTextError | None = None
         for attempt in range(max_retries + 1):
             try:
                 return await self._chat_once(
+                    accounting=accounting,
                     system=system,
                     user=user,
                     model=model,
                     max_tokens=max_tokens,
                 )
+            except CapacityWait:
+                raise
             except WormsoftTextError as exc:
                 last_error = exc
             except Exception as exc:
@@ -394,6 +437,7 @@ class WormsoftTextClient:
         model_override: str | None = None,
         provider_override: str | None = None,
         max_tokens: int = 1024,
+        accounting=None,
     ) -> GigaChatResponse:
         del pro, provider_override
         if not self.is_available:
@@ -414,6 +458,7 @@ class WormsoftTextClient:
 
         try:
             resp = await self._chat_with_retry(
+                accounting=accounting,
                 system=system,
                 user=user,
                 model=model,
@@ -431,6 +476,7 @@ class WormsoftTextClient:
                 prompt_tokens=usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens,
                 billable_tokens=usage.billable_tokens,
+                cached_prompt_tokens=usage.precached_prompt_tokens,
             )
             return GigaChatResponse(
                 content=(resp.choices[0].message.content or ""),
@@ -438,7 +484,10 @@ class WormsoftTextClient:
                 requested_model=model,
                 provider="wormsoft",
                 usage=usage,
+                finish_reason=getattr(resp.choices[0], "finish_reason", None),
             )
+        except CapacityWait:
+            raise
         except WormsoftTextError as exc:
             self._observe_rate_limit(exc, task)
             note_llm_request(self._service_name, task, "wormsoft", model, "", "error")
@@ -456,6 +505,7 @@ class WormsoftTextClient:
         prompt: str = "",
         model_override: str | None = None,
         max_tokens: int = 1024,
+        accounting=None,
     ) -> GigaChatResponse:
         if not self.is_available:
             raise WormsoftTextError(
@@ -476,6 +526,7 @@ class WormsoftTextClient:
         mt = max(256, min(8192, int(max_tokens or 1024)))
         try:
             resp = await self._vision_with_retry(
+                accounting=accounting,
                 prompt=text_prompt,
                 image_bytes=image_bytes,
                 model=model,
@@ -495,6 +546,7 @@ class WormsoftTextClient:
                 prompt_tokens=usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens,
                 billable_tokens=usage.billable_tokens,
+                cached_prompt_tokens=usage.precached_prompt_tokens,
             )
             return GigaChatResponse(
                 content=raw_content,
@@ -502,8 +554,11 @@ class WormsoftTextClient:
                 requested_model=model,
                 provider="wormsoft",
                 usage=usage,
+                finish_reason=getattr(resp.choices[0], "finish_reason", None),
                 parsed=parsed,
             )
+        except CapacityWait:
+            raise
         except WormsoftTextError as exc:
             self._observe_rate_limit(exc, "vision")
             note_llm_request(self._service_name, "vision", "wormsoft", model, "", "error")

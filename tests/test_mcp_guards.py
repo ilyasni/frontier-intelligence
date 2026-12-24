@@ -46,8 +46,12 @@ def test_ssrf_blocks_non_http_scheme(url: str) -> None:
 
 
 @pytest.mark.unit
-def test_ssrf_allows_public_host() -> None:
-    # example.com резолвится в публичный IP — не должен блокироваться.
+def test_ssrf_allows_public_host(monkeypatch) -> None:
+    async def resolve(host):
+        assert host == "example.com"
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(guards, "_resolve_addresses", resolve)
     _run_ssrf("https://example.com/")
 
 

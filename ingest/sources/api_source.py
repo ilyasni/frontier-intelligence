@@ -5,6 +5,7 @@ import csv
 import io
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -137,10 +138,20 @@ class APISource(StructuredSource):
         tags = ensure_list(dig_path(raw_item, field_map.get("tags", "tags")))
         linked_urls = ensure_list(dig_path(raw_item, field_map.get("linked_urls", "linked_urls")))
         guid = dig_path(raw_item, field_map.get("id", "id"))
+        if guid:
+            encoded_id = quote(str(guid), safe="")
+            if template := field_map.get("url_template"):
+                url = template.format(id=encoded_id)
+            if template := field_map.get("linked_url_template"):
+                linked_urls = [template.format(id=encoded_id), *linked_urls]
         merged_content = content or summary or title
         if not merged_content and not url:
             return None
 
+        references = finalize_linked_urls(linked_urls + extract_urls_from_plain_text(merged_content))
+        extra = {"connector": "api"}
+        if discovery := self.config["parse"].get("discovery_url"):
+            extra.update(discovery_url=discovery, reference_links=references)
         return NormalizedSourceItem(
             external_id=build_external_id(
                 guid=str(guid) if guid else None,
@@ -155,10 +166,8 @@ class APISource(StructuredSource):
             author=author or None,
             published_at=published_at,
             tags=[compact_whitespace(str(tag)) for tag in tags if compact_whitespace(str(tag))],
-            linked_urls=finalize_linked_urls(
-                linked_urls + extract_urls_from_plain_text(merged_content)
-            ),
+            linked_urls=references,
             lang=detect_language(title, summary, merged_content),
             raw_payload=raw_item if isinstance(raw_item, dict) else {"value": raw_item},
-            extra={"connector": "api"},
+            extra=extra,
         )

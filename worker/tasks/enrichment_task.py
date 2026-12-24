@@ -16,6 +16,8 @@ from shared.events.posts_parsed_v1 import PostParsedEvent
 from shared.events.posts_vision_v1 import PostVisionEvent
 from shared.source_quality import source_quality_payload
 from worker.llm_router_client import LLMRouterClient
+from worker.enrichment_stage import InvalidStage, UnresolvedStage, defer_capacity, embed_document, run_stage, stage_delivery, release_stages
+from shared.wormsoft_http import CapacityWait
 from worker.chains.relevance_chain import RelevanceChain
 from worker.chains.concept_chain import ConceptChain
 from worker.chains.relevance_concepts_chain import RelevanceConceptsChain
@@ -510,13 +512,16 @@ class EnrichmentTask:
             if graph_status:
                 await session.execute(text("""
                     INSERT INTO indexing_status (post_id, embedding_status, qdrant_point_id,
-                        graph_status, retry_count, error_message, updated_at)
-                    VALUES (:post_id, :status, :qdrant_id, :graph_status, 0, :error, NOW())
+                        graph_status, retry_count, error_message, last_processed_at, updated_at)
+                    VALUES (:post_id, :status, :qdrant_id, :graph_status, 0, :error,
+                            CASE WHEN :status = 'done' THEN NOW() ELSE NULL END, NOW())
                     ON CONFLICT (post_id) DO UPDATE SET
                         embedding_status = EXCLUDED.embedding_status,
                         qdrant_point_id = EXCLUDED.qdrant_point_id,
                         graph_status = EXCLUDED.graph_status,
                         error_message = EXCLUDED.error_message,
+                        last_processed_at = CASE WHEN EXCLUDED.embedding_status = 'done'
+                            THEN NOW() ELSE indexing_status.last_processed_at END,
                         updated_at = NOW()
                 """), {
                     "post_id": post_id, "status": status, "qdrant_id": qdrant_id,
@@ -525,12 +530,15 @@ class EnrichmentTask:
             else:
                 await session.execute(text("""
                     INSERT INTO indexing_status (post_id, embedding_status, qdrant_point_id,
-                        retry_count, error_message, updated_at)
-                    VALUES (:post_id, :status, :qdrant_id, 0, :error, NOW())
+                        retry_count, error_message, last_processed_at, updated_at)
+                    VALUES (:post_id, :status, :qdrant_id, 0, :error,
+                            CASE WHEN :status = 'done' THEN NOW() ELSE NULL END, NOW())
                     ON CONFLICT (post_id) DO UPDATE SET
                         embedding_status = EXCLUDED.embedding_status,
                         qdrant_point_id = EXCLUDED.qdrant_point_id,
                         error_message = EXCLUDED.error_message,
+                        last_processed_at = CASE WHEN EXCLUDED.embedding_status = 'done'
+                            THEN NOW() ELSE indexing_status.last_processed_at END,
                         updated_at = NOW()
                 """), {"post_id": post_id, "status": status, "qdrant_id": qdrant_id, "error": error})
             await session.commit()
@@ -682,6 +690,7 @@ class EnrichmentTask:
 
     # ── Main processing ──────────────────────────────────────────────────────
 
+    @stage_delivery
     async def process_event(self, msg_id, data):
         retry_count = int(data.get("retry_count", 0))
         try:
@@ -729,7 +738,7 @@ class EnrichmentTask:
             )
 
         # Publish vision event before relevance check — vision is independent
-        if event.has_media and event.media_urls:
+        if event.has_media and event.media_urls and not data.get("capacity_defer"):
             try:
                 if await self._runtime_vision_enabled():
                     vision_mode, max_media_bytes = self._source_vision_policy(source)
@@ -769,18 +778,20 @@ class EnrichmentTask:
 
             concepts = None
             concept_meta: dict = {}
+            stage = (getattr(self.redis, "redis", None), event.workspace_id, post_id, "enrichment")
             if self._use_joint_relevance_concepts(event):
-                rel, concepts = await self.relevance_concepts.run(
+                (rel, concepts), joint_meta = await run_stage(
+                    *stage, "relevance_concepts", self.relevance_concepts,
                     content=event.content,
                     workspace_name=ws.get("name", event.workspace_id),
                     categories=categories,
                     threshold=threshold,
                 )
-                joint_meta = getattr(self.relevance_concepts, "last_meta", {}) or {}
                 concept_meta = dict(joint_meta)
                 self._log_llm_task("relevance_concepts", post_id, self._chain_log_meta(joint_meta))
             else:
-                rel = await self.relevance.run(
+                rel, _ = await run_stage(
+                    *stage, "relevance", self.relevance,
                     content=event.content,
                     workspace_name=ws.get("name", event.workspace_id),
                     categories=categories,
@@ -845,23 +856,22 @@ class EnrichmentTask:
                         "relevance_decision log failed post=%s: %s", post_id[:8], exc
                     )
                 await self.redis.xack(STREAM_IN, GROUP, msg_id)
+                await release_stages()
                 logger.debug("Dropped %s score=%.2f", post_id[:8], rel["score"])
                 return
 
             if concepts is None:
-                concepts = await self.concept.run(event.content)
-                concept_meta = getattr(self.concept, "last_meta", {}) or {}
+                concepts, concept_meta = await run_stage(*stage, "concepts", self.concept, content=event.content)
                 self._log_llm_task("concepts", post_id, self._chain_log_meta(concept_meta))
 
             # Tags: high-weight concept names (weight >= 3)
             tags = [c["name"] for c in concepts if c.get("weight", 0) >= 3]
-            valence = await self.valence.run(event.content)
-            valence_meta = getattr(self.valence, "last_meta", {}) or {}
+            valence, valence_meta = await run_stage(*stage, "valence", self.valence, content=event.content)
             self._log_llm_task("valence", post_id, self._chain_log_meta(valence_meta))
             source_region, market_scope = self._source_metadata(source)
 
             embed_text = event.content[:2000]
-            vector = await self.gigachat.embed(embed_text, purpose="document")
+            vector = await embed_document(self.gigachat, embed_text, self.settings)
 
             payload = {
                 "workspace_id": event.workspace_id,
@@ -955,9 +965,19 @@ class EnrichmentTask:
             # стрим на первом же скрейпе и обязан погаснуть после раската —
             # это проверка не только уборки, но и самого детектора.
             await self.redis.xack(STREAM_IN, GROUP, msg_id)
+            await release_stages()
             logger.info("Enriched %s score=%.2f cat=%s concepts=%d tags=%d",
                 post_id[:8], rel["score"], rel["category"], len(concepts), len(tags))
 
+        except CapacityWait:
+            await defer_capacity(self.redis, STREAM_IN, GROUP, msg_id, data)
+        except UnresolvedStage as exc:
+            # Владелец этапа ещё может завершить запись. Оставить в PEL до reclaim.
+            logger.warning("llm_stage_unresolved post=%s reason=%s", post_id, exc)
+        except InvalidStage as exc:
+            await self._update_indexing_status(post_id, "error", error=str(exc), workspace_id=event.workspace_id)
+            await self.redis.xack(STREAM_IN, GROUP, msg_id)
+            await release_stages()
         except Exception as exc:
             if qdrant_upserted:
                 try:
@@ -967,14 +987,15 @@ class EnrichmentTask:
                     logger.warning("Failed to roll back Qdrant point for %s: %s", post_id[:8], del_exc)
             if retry_count < self.settings.indexing_max_retries:
                 logger.warning("Enrichment failed (retry %d): %s", retry_count + 1, exc)
-                await self.redis.xack(STREAM_IN, GROUP, msg_id)
                 await self.redis.xadd(STREAM_IN, {**data, "retry_count": str(retry_count + 1)})
+                await self.redis.xack(STREAM_IN, GROUP, msg_id)
             else:
                 logger.error("Max retries exceeded for %s: %s", post_id, exc)
                 await self._update_indexing_status(
                     post_id, "error", error=str(exc)[:500], workspace_id=event.workspace_id
                 )
                 await self.redis.xack(STREAM_IN, GROUP, msg_id)
+                await release_stages()
 
     async def _gather_process_bounded(self, pairs: list[tuple[str, dict]]) -> None:
         """Обработка батча с ограничением параллелизма (снижает пики 429 к GigaChat)."""

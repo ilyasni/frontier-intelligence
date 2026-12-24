@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from email.header import Header
 import logging
 import re
 from pathlib import Path
@@ -181,7 +182,7 @@ async def _send_ntfy_alert_message(
         "Content-Type": "text/plain; charset=utf-8",
     }
     if title:
-        headers["Title"] = title
+        headers["Title"] = title if title.isascii() else Header(title, "utf-8", maxlinelen=998).encode()
     if priority:
         headers["Priority"] = priority
     if tags:
@@ -221,8 +222,29 @@ async def _send_ntfy_alert_message(
     return True
 
 
+def fully_resolved(payload: dict[str, Any]) -> bool:
+    return (
+        payload.get("status") == "resolved"
+        and not int(payload.get("truncatedAlerts") or 0)
+        and all(alert.get("status", "resolved") == "resolved" for alert in payload.get("alerts", []))
+    )
+
+
+def alert_priority(payload: dict[str, Any]) -> str:
+    if fully_resolved(payload):
+        return "low"
+    labels = payload.get("commonLabels") or {}
+    if labels.get("severity") == "critical":
+        return "max"
+    if not payload.get("truncatedAlerts") and labels.get("alertname") in {
+        "FrontierWormsoftFallbackBurst", "FrontierOpenRouterVisionFallbackBurst",
+        "FrontierOpenRouterTextFallbackBurst", "FrontierSourceDatelessRatioJumped",
+    }:
+        return "low"
+    return "high"
+
+
 def format_alertmanager_message(payload: dict[str, Any]) -> str:
-    status = str(payload.get("status") or "firing").upper()
     common_labels = payload.get("commonLabels") or {}
     common_annotations = payload.get("commonAnnotations") or {}
     alerts = payload.get("alerts") or []
@@ -232,25 +254,36 @@ def format_alertmanager_message(payload: dict[str, Any]) -> str:
     service = str(
         common_labels.get("service") or common_labels.get("job") or "frontier"
     )
+    if fully_resolved(payload):
+        return f"Frontier · {service}\nВосстановлено · {alertname}\nДействий не требуется."
+    truncated = int(payload.get("truncatedAlerts") or 0)
+    status = "PARTIAL" if truncated else "FIRING"
+    active = [alert for alert in alerts if alert.get("status") != "resolved"]
+    example = (active[0].get("annotations") or {}) if active else {}
+    summary = common_annotations.get("summary") or example.get("summary") or alertname
+    action = common_annotations.get("action") or example.get("action")
+    if not active and truncated:
+        summary = "Alertmanager передал только часть группы."
+        action = f"Откройте группу {alertname} в Alertmanager и проверьте оставшиеся активные тревоги."
+    if not action:
+        action = f"На CT109 откройте {alertname} в Prometheus → Alerts. Сверьте время сбоя с журналом {service}."
     lines = [
         f"Frontier {status}: {alertname}",
+        f"Что случилось: {str(summary)[:240]}",
+        f"Что делать: {str(action)[:450]}",
         f"severity: {severity}",
         f"service: {service}",
         f"alerts: {len(alerts)}",
     ]
 
-    summary = str(common_annotations.get("summary") or "").strip()
     description = str(common_annotations.get("description") or "").strip()
     runbook_url = str(common_annotations.get("runbook_url") or "").strip()
-    if summary:
-        lines.append(f"summary: {summary}")
-    if description:
-        lines.append(f"description: {description}")
 
-    for alert in alerts[:5]:
+    for alert in active[:10]:
         labels = alert.get("labels") or {}
         item_bits = []
         for key in (
+            "source_id", "workspace", "task", "reason", "to_provider", "stage",
             "job",
             "instance",
             "stream",
@@ -261,15 +294,16 @@ def format_alertmanager_message(payload: dict[str, Any]) -> str:
         ):
             value = str(labels.get(key) or "").strip()
             if value:
-                item_bits.append(f"{key}={value}")
+                item_bits.append(f"{key}={value[:80]}")
         if item_bits:
             lines.append(f"- {' '.join(item_bits)}")
 
-    truncated = int(payload.get("truncatedAlerts") or 0)
     if truncated > 0:
         lines.append(f"truncated_alerts: {truncated}")
     if runbook_url:
         lines.append(f"runbook: {runbook_url}")
+    if description and active:
+        lines.append(description)
     return truncate_ntfy_message(
         "\n".join(lines),
         suffix="\n… message truncated",

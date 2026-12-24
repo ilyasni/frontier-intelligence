@@ -4,6 +4,8 @@ from __future__ import annotations
 import time
 
 from shared.config import get_settings
+from shared.wormsoft_http import extend_pause
+from shared.wormsoft_plan import load_wormsoft_plan
 
 QUARANTINE_KEY = "wormsoft:quarantine_until"
 LAST_START_KEY = "wormsoft:last_started_at"
@@ -12,7 +14,8 @@ FAILURE_BURST_KEY = "wormsoft:failure_burst"
 _RESERVE_SLOT_LUA = """
 local quarantine_key = KEYS[1]
 local last_start_key = KEYS[2]
-local now_ts = tonumber(ARGV[1])
+local clock = redis.call('TIME')
+local now_ts = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
 local min_interval_ms = tonumber(ARGV[2])
 
 local quarantine_until = tonumber(redis.call('GET', quarantine_key) or '0')
@@ -23,7 +26,7 @@ end
 local last_started_at = tonumber(redis.call('GET', last_start_key) or '0')
 local next_allowed_at = last_started_at + (min_interval_ms / 1000.0)
 if next_allowed_at > now_ts then
-  return {'guard_interval', quarantine_until, next_allowed_at - now_ts}
+  return {'guard_interval', quarantine_until, tostring(next_allowed_at - now_ts)}
 end
 
 redis.call('SET', last_start_key, tostring(now_ts), 'EX', 120)
@@ -63,14 +66,15 @@ class WormsoftSharedGuard:
         return self._managed_redis
 
     async def reserve_slot(self) -> tuple[bool, str]:
-        if not bool(getattr(self._settings, "wormsoft_shared_guard_enabled", False)):
+        runtime = bool(getattr(self._settings, "wormsoft_runtime_profile_enabled", False))
+        if not runtime and not bool(getattr(self._settings, "wormsoft_shared_guard_enabled", False)):
             return True, "ok"
         try:
             redis = await self._client()
         except Exception:
             return False, "guard_unavailable"
         if redis is None:
-            return True, "ok"
+            return (False, "guard_unavailable") if runtime else (True, "ok")
 
         now = time.time()
         interval_ms = max(
@@ -78,6 +82,9 @@ class WormsoftSharedGuard:
             int(getattr(self._settings, "wormsoft_min_request_interval_ms", 2000) or 2000),
         )
         try:
+            if runtime:
+                profile = await load_wormsoft_plan(redis, self._settings, service_name=self._service_name)
+                interval_ms = 60000.0 / profile.requests_per_minute
             if hasattr(redis, "eval"):
                 raw_result = await redis.eval(
                     _RESERVE_SLOT_LUA,
@@ -112,11 +119,7 @@ class WormsoftSharedGuard:
         redis = await self._client()
         if redis is None:
             return
-        now = time.time()
-        current = float(await redis.get(QUARANTINE_KEY) or 0.0)
-        effective_until = max(current, float(until_ts or 0.0))
-        ttl = max(60, int(effective_until - now))
-        await redis.set(QUARANTINE_KEY, str(effective_until), ex=ttl)
+        await extend_pause(redis, until_ts)
 
     async def record_success(self) -> None:
         try:

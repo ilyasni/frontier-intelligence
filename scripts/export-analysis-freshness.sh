@@ -21,6 +21,21 @@ PG_CONTAINER=frontier-intelligence-postgres-1
 mkdir -p "$OUT_DIR"
 
 emit() {
+    # Отдельный oneshot может падать при здоровых контейнерах и свежих кластерах.
+    # На хостах без этого unit метрика отсутствует. Ошибка D-Bus не должна
+    # ломать остальной экспорт или подменяться нулём.
+    local claim_unit failed
+    if claim_unit=$(timeout 5 systemctl show frontier-claim-discovery.service \
+            --no-pager -p LoadState -p ActiveState 2>/dev/null) &&
+        grep -qx 'LoadState=loaded' <<<"$claim_unit" &&
+        grep -q '^ActiveState=.' <<<"$claim_unit"; then
+        failed=0
+        if grep -qx 'ActiveState=failed' <<<"$claim_unit"; then failed=1; fi
+        echo '# HELP frontier_claim_discovery_failed Whether the claim discovery service is failed.'
+        echo '# TYPE frontier_claim_discovery_failed gauge'
+        printf 'frontier_claim_discovery_failed %s\n' "$failed"
+    fi
+
     echo '# HELP frontier_analysis_last_update_timestamp_seconds Unix time of the most recent analysis-layer row write.'
     echo '# TYPE frontier_analysis_last_update_timestamp_seconds gauge'
     echo '# HELP frontier_analysis_rows_total Rows in the analysis-layer table for this workspace.'
@@ -173,7 +188,9 @@ emit() {
     docker exec "$PG_CONTAINER" psql -U "${POSTGRES_USER:-frontier}" -d "${POSTGRES_DB:-frontier}" \
         -At -F'|' -c "
             WITH src AS (
-                SELECT id, workspace_id, source_type FROM sources WHERE is_enabled
+                SELECT id, workspace_id, source_type,
+                       COALESCE(extra->>'date_policy', 'required') AS date_policy
+                  FROM sources WHERE is_enabled
             ),
             agg AS (
                 SELECT p.source_id,
@@ -190,16 +207,16 @@ emit() {
                   FROM posts p
                  GROUP BY p.source_id
             )
-            SELECT s.id, s.workspace_id, s.source_type,
+            SELECT s.id, s.workspace_id, s.source_type, s.date_policy,
                    COALESCE(a.recent_n, 0), COALESCE(a.recent_null, 0),
                    COALESCE(a.prior_n, 0),  COALESCE(a.prior_null, 0)
               FROM src s LEFT JOIN agg a ON a.source_id = s.id
              ORDER BY s.id
-        " </dev/null | while IFS='|' read -r sid ws stype recent_n recent_null prior_n prior_null; do
+        " </dev/null | while IFS='|' read -r sid ws stype date_policy recent_n recent_null prior_n prior_null; do
         if [ -z "${sid:-}" ]; then
             continue
         fi
-        labels="source_id=\"$sid\",workspace=\"$ws\",source_type=\"$stype\""
+        labels="source_id=\"$sid\",workspace=\"$ws\",source_type=\"$stype\",date_policy=\"$date_policy\""
         printf 'frontier_source_posts_in_window{%s,window="7d"} %s\n' \
             "$labels" "${recent_n:-0}"
         printf 'frontier_source_posts_in_window{%s,window="prior"} %s\n' \

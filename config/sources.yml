@@ -1029,12 +1029,12 @@ sources:
       parse:
         full_content: false
 
-  # batch:design_ux — новые id выключены до смока
+  # batch:design_ux — Baymard остаётся под прежним id, чтобы сохранить posts/source_runs.
   - id: web_baymard_blog
     workspace_id: design
-    source_type: web
+    source_type: rss
     name: Baymard UX Research Blog
-    url: https://baymard.com/blog
+    url: https://baymard.com/blog/feed.xml
     schedule_cron: "25 */3 * * *"
     is_enabled: true
     proxy_config:
@@ -1046,22 +1046,159 @@ sources:
       quality_tier: trusted
       expected_signal_types: [ecommerce_ux, checkout, forms, product_design]
       source_authority: 0.8
+      fetch:
+        max_items_per_run: 20
+      parse:
+        full_content: true
+        article_selector: "article .prose"
+
+  # batch:design_source_pilot_20261020 — 7 издателей, один feed Built for Mars.
+  # При первом опросе RSSSource не применяет lookback_hours: cap ограничивает число
+  # последних записей, а не их возраст. Остальные два feed Built for Mars
+  # не подключены, чтобы один издатель не увеличивал trend source_count.
+  - id: design_rss_builtformars_case_studies
+    workspace_id: design
+    source_type: rss
+    name: Built for Mars Case Studies
+    url: https://builtformars.com/case-studies/feed.xml
+    schedule_cron: "7 */4 * * *"
+    is_enabled: true
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: trusted
+      expected_signal_types: [ux_research, product_design, onboarding]
+      source_authority: 0.82
+      fetch:
+        max_items_per_run: 3
+      parse:
+        full_content: true
+        article_selector: '[class*="CaseStudy-module"][class*="stickyMain"]'
+
+  - id: design_rss_figma_blog
+    workspace_id: design
+    source_type: rss
+    name: Figma Blog
+    url: https://www.figma.com/blog/feed/atom.xml
+    schedule_cron: "14 */4 * * *"
+    is_enabled: true
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: primary
+      expected_signal_types: [design_systems, design_tools, product_design]
+      source_authority: 0.86
+      fetch:
+        max_items_per_run: 10
+      parse:
+        full_content: true
+        article_selector: "main"
+        article_date_selector: "main time[datetime]"
+        article_date_format: "%B %d, %Y"
+
+  - id: design_rss_webdesignerdepot
+    workspace_id: design
+    source_type: rss
+    name: Web Designer Depot
+    url: https://webdesignerdepot.com/feed/
+    schedule_cron: "21 */4 * * *"
+    is_enabled: true
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: trusted
+      expected_signal_types: [web_design, ui, interaction_design]
+      source_authority: 0.72
+      fetch:
+        max_items_per_run: 10
+      parse:
+        full_content: true
+        article_selector: ".article-single"
+
+  - id: design_rss_figmalion
+    workspace_id: design
+    source_type: rss
+    name: Figmalion
+    url: https://figmalion.com/feed.atom
+    schedule_cron: "28 */6 * * *"
+    is_enabled: true
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: standard
+      expected_signal_types: [figma, design_tools, design_systems]
+      source_authority: 0.68
+      fetch:
+        max_items_per_run: 10
       parse:
         full_content: false
-        listing_selector: "article, .card, li"
-        link_selector: "a[href]"
-        title_selector: "h2, h3"
-        date_selector: "time"
-        article_selector: "article, main"
 
-    # ОСТАЁТСЯ ВЫКЛЮЧЕННЫМ НАМЕРЕННО (проверено 2026-08-05): это тот же фид,
+  - id: design_rss_readymag
+    workspace_id: design
+    source_type: rss
+    name: Readymag Blog
+    url: https://blog.readymag.com/rss/
+    schedule_cron: "35 */6 * * *"
+    is_enabled: true
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: trusted
+      expected_signal_types: [digital_craft, web_design, creative_work]
+      source_authority: 0.72
+      fetch:
+        max_items_per_run: 15
+      parse:
+        full_content: false
 
+  - id: design_rss_designpub
+    workspace_id: design
+    source_type: rss
+    name: Design Pub
+    url: https://designpub.ru/feed
+    schedule_cron: "42 */4 * * *"
+    is_enabled: true
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: standard
+      expected_signal_types: [product_design, ux, design_practice]
+      source_authority: 0.62
+      source_region: ru
+      market_scope: local
+      fetch:
+        max_items_per_run: 10
+      parse:
+        full_content: true
+        article_selector: "#public-article .prose"
+
+  - id: design_rss_w3c_wai
+    workspace_id: design
+    source_type: rss
+    name: W3C WAI News
+    url: https://www.w3.org/WAI/feed.xml
+    schedule_cron: "49 */12 * * *"
+    is_enabled: true
+    extra:
+      rollout_batch: batch:design_source_pilot_20261020
+      quality_tier: primary
+      expected_signal_types: [accessibility, standards, inclusive_design]
+      source_authority: 0.9
+      fetch:
+        max_items_per_run: 10
+      parse:
+        full_content: false
+
+  # ОСТАЁТСЯ ВЫКЛЮЧЕННЫМ НАМЕРЕННО (проверено 2026-08-05): это тот же фид,
   # что у включённого design_rss_smashing, и тот же воркспейс design.
-
   # Включение удвоит поток и счёт LLM, не добавив ни одного нового материала.
-
   # Прежде чем включать — убедись, что design_rss_smashing выключен или
-
   # что фиды разошлись.
 
   - id: rss_smashingmagazine
@@ -1268,6 +1405,9 @@ sources:
       quality_tier: research
       expected_signal_types: [research, ai, llm]
       source_authority: 0.86
+      parse:
+        full_content: true
+        hf_blog_authors: true
 
   - id: ai_research_rss_bair
     workspace_id: ai_research
@@ -1325,6 +1465,9 @@ sources:
       quality_tier: trusted
       expected_signal_types: [ai, llm, industry]
       source_authority: 0.84
+      parse:
+        full_content: true
+        hf_blog_authors: true
 
   # design
   - id: design_rss_nng
@@ -1401,6 +1544,9 @@ sources:
       quality_tier: trusted
       expected_signal_types: [ai, product, llm]
       source_authority: 0.84
+      parse:
+        full_content: true
+        hf_blog_authors: true
 
   # ── Discovery 2026-06-28: frontier labs, trend synthesis, CX/UX research, RU (проверены курлом) ──
   # ai_research
@@ -1898,8 +2044,12 @@ sources:
     workspace_id: design
     source_type: rss
     name: Дайджест продуктового дизайна (Ветров)
-    url: https://jvetrau.com/feed/
+    url: https://jvetrau.com/digest/rss.xml
     schedule_cron: "53 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
     extra:
       quality_tier: trusted
       expected_signal_types: [design, ux, research]
@@ -2022,6 +2172,9 @@ sources:
       source_authority: 0.92
       parse:
         full_content: true
+        listing_selector: "main a[href^='/research/']:has(h3), main h3 a[href^='/research/']"
+        article_selector: main
+        preserve_links: true
   - id: ai_research_web_meta_ai
     workspace_id: ai_research
     source_type: web
@@ -2592,3 +2745,349 @@ sources:
         mode: skip
       fetch:
         lookback_hours: 72
+
+  # AI Research — каталоги первоисточников и версионируемые справочные материалы.
+  - id: ai_research_hf_daily_papers
+    workspace_id: ai_research
+    source_type: api
+    name: Hugging Face Daily Papers
+    url: https://huggingface.co/api/daily_papers
+    schedule_cron: "2 */6 * * *"
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 50
+      parse:
+        full_content: false
+        discovery_url: https://huggingface.co/papers
+        field_map:
+          id: paper.id
+          url_template: "https://huggingface.co/papers/{id}"
+          linked_url_template: "https://arxiv.org/abs/{id}"
+          linked_urls: paper.githubRepo
+          title: title
+          content: summary
+          summary: summary
+          published_at: paper.publishedAt
+
+  - id: ai_research_rss_acl_papers
+    workspace_id: ai_research
+    source_type: rss
+    name: ACL Anthology — новые статьи
+    url: https://aclanthology.org/papers/index.xml
+    schedule_cron: "9 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 50
+      parse:
+        full_content: false
+
+  - id: ai_research_web_openai_research_index
+    workspace_id: ai_research
+    source_type: web
+    name: OpenAI Research Index
+    url: https://openai.com/research/index/
+    schedule_cron: "16 */6 * * *"
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "main a[href^='/index/'], main a[href*='deploymentsafety.openai.com/']"
+        full_content: true
+        article_selector: main
+        article_date_selector: '[data-article-hero-copy-region="meta"] p.text-meta'
+        article_date_format: "%B %d, %Y"
+
+  - id: ai_research_web_google_publications
+    workspace_id: ai_research
+    source_type: web
+    name: Google Research Publications
+    url: https://research.google/pubs/
+    schedule_cron: "23 */6 * * *"
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: ".row-card__body > a[href*='/pubs/']"
+        full_content: true
+        article_selector: main
+
+  - id: ai_research_web_deepmind_publications
+    workspace_id: ai_research
+    source_type: web
+    name: Google DeepMind Publications
+    url: https://deepmind.google/research/publications/
+    schedule_cron: "32 */6 * * *"
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "main li.list-group__item:has(a[href*='/research/publications/'])"
+        link_selector: "a[href]"
+        title_selector: dd:last-of-type
+        full_content: true
+        article_selector: main
+
+  - id: ai_research_web_msr_publications
+    workspace_id: ai_research
+    source_type: web
+    name: Microsoft Research Publications
+    url: https://www.microsoft.com/en-us/research/publications/
+    schedule_cron: "41 */6 * * *"
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "main h3 a[href*='/research/publication/']"
+        full_content: true
+        article_selector: main
+
+  - id: ai_research_web_ai2_papers
+    workspace_id: ai_research
+    source_type: web
+    name: Ai2 Papers
+    url: https://allenai.org/papers
+    schedule_cron: "43 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "main div:has(> h2 a[href*='semanticscholar.org/paper/'])"
+        link_selector: h2 a
+        title_selector: h2
+        full_content: false
+
+  - id: ai_research_web_openreview_tmlr
+    workspace_id: ai_research
+    source_type: web
+    name: OpenReview — TMLR, принятые статьи
+    url: https://www.jmlr.org/tmlr/papers/
+    schedule_cron: "50 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "ul.list-papers > li:has(a[href*='openreview.net/forum'])"
+        link_selector: "a[href*='openreview.net/forum']"
+        title_selector: h4
+        full_content: false
+
+  - id: ai_research_web_openreview_colm_2026
+    workspace_id: ai_research
+    source_type: web
+    name: OpenReview — COLM 2026
+    url: https://colm.cc/Conferences/2026/AcceptedPapers
+    schedule_cron: "57 */6 * * *"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 15
+      parse:
+        preserve_links: true
+        listing_selector: "a[href*='openreview.net/forum?id=']"
+        full_content: false
+
+  - id: ai_research_api_openreview_iclr_2026
+    workspace_id: ai_research
+    source_type: api
+    name: OpenReview — ICLR 2026
+    url: https://iclr.cc/static/virtual/data/iclr-2026-orals-posters.json
+    schedule_cron: "17 4 * * 0"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 20
+        timeout_sec: 75
+      parse:
+        full_content: false
+        discovery_url: https://iclr.cc/virtual/2026/papers.html
+        field_map:
+          items_path: results
+          id: id
+          url: paper_url
+          title: name
+          summary: name
+          content: name
+          linked_urls: url
+          tags: keywords
+
+  - id: ai_research_api_openreview_neurips_2026
+    workspace_id: ai_research
+    source_type: api
+    name: OpenReview — NeurIPS 2026
+    url: https://neurips.cc/static/virtual/data/neurips-2026-orals-posters.json
+    schedule_cron: "24 4 * * 0"
+    proxy_config:
+      type: socks5
+      host: xray
+      port: 10808
+    extra:
+      quality_tier: research
+      fetch:
+        max_items_per_run: 20
+        timeout_sec: 75
+      parse:
+        full_content: false
+        discovery_url: https://neurips.cc/virtual/2026/papers.html
+        field_map:
+          items_path: results
+          id: id
+          url: paper_url
+          title: name
+          summary: name
+          content: name
+          linked_urls: url
+          tags: keywords
+
+  - id: ai_research_ref_kaggle_prompt_engineering
+    workspace_id: ai_research
+    source_type: web
+    name: Google / Kaggle — Prompt Engineering (Lee Boonstra)
+    url: https://www.kaggle.com/whitepaper-prompt-engineering
+    schedule_cron: "18 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: pdf
+          title: Prompt Engineering — Lee Boonstra
+          content_url: "https://drive.usercontent.google.com/download?id=1AbaBYbEa_EbPelsT40-vj64L-2IwUJHy&export=download"
+
+  - id: ai_research_ref_workspace_prompting_101
+    workspace_id: ai_research
+    source_type: web
+    name: Google Workspace — Prompting guide 101
+    url: https://services.google.com/fh/files/misc/gemini_for_workspace_prompt_guide_october_2024_digital_final.pdf
+    schedule_cron: "25 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: pdf
+          title: Google Workspace with Gemini — Prompting guide 101 (October 2024)
+
+  - id: ai_research_ref_openai_agents
+    workspace_id: ai_research
+    source_type: web
+    name: OpenAI — A practical guide to building agents
+    url: https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf
+    schedule_cron: "32 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: pdf
+          title: A practical guide to building agents
+
+  - id: ai_research_ref_anthropic_tutorial
+    workspace_id: ai_research
+    source_type: web
+    name: Anthropic — Interactive Prompt Engineering Tutorial
+    url: https://github.com/anthropics/prompt-eng-interactive-tutorial
+    schedule_cron: "39 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: github_notebooks
+          repository: anthropics/prompt-eng-interactive-tutorial
+          branch: master
+          path_glob: "Anthropic 1P/*.ipynb"
+
+  - id: ai_research_ref_hands_on_llms
+    workspace_id: ai_research
+    source_type: web
+    name: Hands-On Large Language Models
+    url: https://github.com/HandsOnLLM/Hands-On-Large-Language-Models
+    schedule_cron: "46 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: github_notebooks
+          repository: HandsOnLLM/Hands-On-Large-Language-Models
+          branch: main
+          path_glob: "chapter*/*.ipynb"
+
+  - id: ai_research_ref_alisa_liu
+    workspace_id: ai_research
+    source_type: web
+    name: Alisa Liu — Notes on the Industry Job Search
+    url: https://alisawuffles.github.io/blog/job-search/
+    schedule_cron: "53 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: html
+          selector: article .prose
+          title: Alisa Liu — Notes on the Industry Job Search (Preparation)
+
+  - id: ai_research_ref_llms_local
+    workspace_id: ai_research
+    source_type: web
+    name: 0xSojalSec — LLMs-local
+    url: https://github.com/0xSojalSec/LLMs-local
+    schedule_cron: "0 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: markdown
+          title: 0xSojalSec — LLMs-local
+          content_url: https://raw.githubusercontent.com/0xSojalSec/LLMs-local/main/README.md
+
+  - id: ai_research_ref_agentic_rl
+    workspace_id: ai_research
+    source_type: web
+    name: 0xSojalSec — Agentic-RL
+    url: https://github.com/0xSojalSec/Agentic-RL
+    schedule_cron: "7 3 * * 0"
+    extra:
+      quality_tier: research
+      date_policy: undated_reference
+      parse:
+        reference:
+          format: markdown
+          title: 0xSojalSec — Agentic-RL
+          content_url: https://raw.githubusercontent.com/0xSojalSec/Agentic-RL/main/README.md

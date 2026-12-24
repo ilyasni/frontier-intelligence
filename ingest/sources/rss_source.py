@@ -122,14 +122,19 @@ class RSSSource(StructuredSource):
                     content_parts.append(part_text)
                 content_urls.extend(part_urls)
         content = "\n\n".join(part for part in content_parts if part) or summary or title
-        published_at = parse_datetime(
-            getattr(raw_item, "published_parsed", None)
-            or raw_item.get("published_parsed")
-            or getattr(raw_item, "published", None)
-            or raw_item.get("published")
-            or getattr(raw_item, "updated_parsed", None)
-            or raw_item.get("updated_parsed")
-        )
+        # When an article date selector is configured, the article is the authority.
+        # In particular, Atom updated can be much newer than the publication date.
+        article_date_selector = (self.config.get("parse") or {}).get("article_date_selector")
+        published_at = None
+        if not article_date_selector:
+            published_at = parse_datetime(
+                getattr(raw_item, "published_parsed", None)
+                or raw_item.get("published_parsed")
+                or getattr(raw_item, "published", None)
+                or raw_item.get("published")
+                or getattr(raw_item, "updated_parsed", None)
+                or raw_item.get("updated_parsed")
+            )
         author = compact_whitespace(getattr(raw_item, "author", None) or raw_item.get("author"))
         tags = [
             compact_whitespace(tag.get("term"))

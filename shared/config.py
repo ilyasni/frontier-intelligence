@@ -1,6 +1,7 @@
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from shared.embedding_models import expected_embedding_dim
@@ -8,6 +9,10 @@ from shared.embedding_models import expected_embedding_dim
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    embeddings_provider: Literal["gigachat", "cloudru"] = Field("gigachat", alias="EMBEDDINGS_PROVIDER")
+    cloudru_embeddings_api_base: str = Field("https://foundation-models.api.cloud.ru/v1", alias="CLOUDRU_EMBEDDINGS_API_BASE")
+    cloudru_embeddings_api_key: SecretStr = Field(SecretStr(""), alias="CLOUDRU_EMBEDDINGS_API_KEY")
 
     # PostgreSQL
     database_url: str = Field(..., alias="DATABASE_URL")
@@ -246,6 +251,7 @@ class Settings(BaseSettings):
         0,
         alias="LLM_RUNTIME_PROVIDER_GIGACHAT_DAILY_REQUEST_LIMIT",
     )
+    wormsoft_runtime_profile_enabled: bool = Field(False, alias="WORMSOFT_RUNTIME_PROFILE_ENABLED")
     wormsoft_credit_throttle_enabled: bool = Field(
         False,
         alias="WORMSOFT_CREDIT_THROTTLE_ENABLED",
@@ -532,6 +538,10 @@ class Settings(BaseSettings):
         "25 * * * *",
         alias="ADMIN_TREND_ALERT_CRON",
     )
+    admin_display_title_cron: str = Field(
+        "*/15 * * * *",
+        alias="ADMIN_DISPLAY_TITLE_CRON",
+    )
     admin_xray_health_cron: str = Field(
         "*/5 * * * *",
         alias="ADMIN_XRAY_HEALTH_CRON",
@@ -600,6 +610,9 @@ class Settings(BaseSettings):
     trend_alert_min_source_count: int = Field(3, alias="TREND_ALERT_MIN_SOURCE_COUNT")
     trend_alert_max_per_run: int = Field(2, alias="TREND_ALERT_MAX_PER_RUN")
     trend_alert_max_per_7d: int = Field(2, alias="TREND_ALERT_MAX_PER_7D")
+    trend_alert_max_per_workspace_7d: int = Field(
+        1, ge=0, alias="TREND_ALERT_MAX_PER_WORKSPACE_7D"
+    )
     # Russian LLM briefs (title_ru/insight/opportunity) for stable trend clusters.
     trend_brief_enabled: bool = Field(True, alias="TREND_BRIEF_ENABLED")
     trend_brief_max_per_run: int = Field(20, alias="TREND_BRIEF_MAX_PER_RUN")

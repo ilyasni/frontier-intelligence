@@ -105,7 +105,9 @@ read_env_value() {
 }
 
 send_ntfy() {
-  local text="$1" ntfy_url credential_file result
+  local text="$1"
+  shift
+  local ntfy_url credential_file result
   ntfy_url="$(read_env_value NTFY_URL)"
   credential_file="$(read_env_value NTFY_WATCHDOG_CREDENTIAL_FILE)"
   if [ -z "$ntfy_url" ] || [ -z "$credential_file" ]; then
@@ -114,7 +116,7 @@ send_ntfy() {
   fi
 
   if result="$(NTFY_URL="$ntfy_url" NTFY_CREDENTIAL_FILE="$credential_file" \
-      timeout 40 python3 "$ROOT_DIR/scripts/notify_ntfy.py" "$text" 2>&1)"; then
+      timeout 40 python3 "$ROOT_DIR/scripts/notify_ntfy.py" "$@" "$text" 2>&1)"; then
     log "отправлено напрямую в ntfy"
     return 0
   fi
@@ -140,7 +142,7 @@ if [ "${#PROBLEMS[@]}" -eq 0 ]; then
   if [ -n "$PREV_SIG" ]; then
     if send_ntfy "Frontier watchdog: контур алертинга восстановлен.
 
-Prometheus и Alertmanager отвечают, FrontierWatchdog на месте, провалов доставки за 15 минут нет."; then
+Prometheus и Alertmanager отвечают, FrontierWatchdog на месте, провалов доставки за 15 минут нет. Действий не требуется." --recovered; then
       : > "$STATE_FILE"
     else
       log "состояние сохранено, повтор recovery на следующем запуске"
@@ -154,7 +156,7 @@ else
   BODY="Frontier watchdog: контур алертинга сломан.
 
 $(printf '  - %s\n' "${PROBLEMS[@]}")
-Это сообщение отправлено в обход admin и маршрутизации Alertmanager.
+Что делать: на CT109 проверьте готовность Prometheus и Alertmanager и ошибки доставки в журнале Alertmanager.
 Хост: $(hostname). Проверено: $(date -Is)."
   log "проблемы: ${PROBLEMS[*]}"
   if [ "$SIG" = "$PREV_SIG" ] && [ $((NOW - PREV_TS)) -lt "$COOLDOWN" ]; then

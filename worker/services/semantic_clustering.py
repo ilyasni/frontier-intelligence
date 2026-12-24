@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,14 @@ from worker.services.clustering_math import (
     terms as _terms,
 )
 from worker.services.missing_signals import run_missing_signals_analysis
+from worker.services.design_practice_gate import candidate_documents, evaluate_candidates
+from worker.services.design_practice import VERSION as PRACTICE_VERSION
+from worker.services.source_diversity import artifact_source_balance
+from worker.services.subgroup_identity import assign_subgroup_identities
+from worker.services.subgroup_retirement import retire_subgroup_parents
+from worker.services.trend_artifacts import independent_artifact_groups
+from worker.services.trend_subgroups import coherent_candidates
+from worker.services.trend_revalidation import retract_trends, sync_retracted_trends
 
 try:
     import numpy as np
@@ -183,6 +192,8 @@ def _components_py(
     graph: dict[str, set[str]] = defaultdict(set)
     for idx, a in enumerate(posts):
         for b in posts[idx + 1 :]:
+            if a.workspace_id != b.workspace_id:
+                continue
             if abs((a.published_at - b.published_at).total_seconds()) / 3600.0 > max_gap_h:
                 continue
             if _cos(a.vector, b.vector) >= threshold:
@@ -216,6 +227,7 @@ def _components_np(
     matrix = np.asarray([p.vector for p in posts], dtype=np.float64)
     norms = np.sqrt((matrix * matrix).sum(axis=1))
     times = np.array([p.published_at.timestamp() for p in posts], dtype=np.float64)
+    workspaces = np.asarray([p.workspace_id for p in posts])
     columns = np.arange(n)
     rows_per_block = max(1, min(n, int(_COMPONENT_BLOCK_BYTES // (8 * max(n, 1)))))
 
@@ -230,6 +242,7 @@ def _components_np(
         del dot, denom
         gap_h = np.abs(times[start:stop, None] - times[None, :]) / 3600.0
         gap_ok = (gap_h <= max_gap_h) & (columns[None, :] > columns[start:stop, None])
+        gap_ok &= workspaces[start:stop, None] == workspaces[None, :]
         edge = (cos >= threshold) & gap_ok
         boundary = gap_ok & (np.abs(cos - threshold) <= _COMPONENT_COSINE_EPS)
 
@@ -394,6 +407,7 @@ async def _apply_originators(
 
 def _trend_cluster_index_text(item: dict[str, Any]) -> str:
     doc_ids = item.get("doc_ids") or []
+    doc_count = item.get("independent_artifact_count", len(doc_ids))
     source_count = int(item.get("source_count") or 0)
     keywords = [str(keyword) for keyword in (item.get("keywords") or []) if str(keyword).strip()]
     evidence_titles = [
@@ -402,7 +416,7 @@ def _trend_cluster_index_text(item: dict[str, Any]) -> str:
         if str(evidence.get("title") or "").strip()
     ]
     insight = str(item.get("insight") or "").strip() or (
-        f"{len(doc_ids)} материалов из {source_count} источников."
+        f"{doc_count} материалов из {source_count} источников."
     )
     parts = [
         str(item.get("title") or "").strip(),
@@ -420,6 +434,7 @@ def _trend_cluster_index_payload(
     signal_id: str, run_id: str, item: dict[str, Any]
 ) -> dict[str, Any]:
     doc_ids = list(item.get("doc_ids") or [])
+    doc_count = item.get("independent_artifact_count", len(doc_ids))
     source_count = int(item.get("source_count") or 0)
     return _json_ready(
         {
@@ -429,7 +444,7 @@ def _trend_cluster_index_payload(
             "title": item.get("title"),
             "title_ru": item.get("title_ru"),
             "insight": item.get("insight")
-            or f"{len(doc_ids)} материалов из {source_count} источников.",
+            or f"{doc_count} материалов из {source_count} источников.",
             "opportunity": item.get("opportunity") or "",
             "time_horizon": "near-term",
             "signal_stage": item.get("signal_stage"),
@@ -447,7 +462,9 @@ def _trend_cluster_index_payload(
             "change_point_count": int(item.get("change_point_count") or 0),
             "change_point_strength": float(item.get("change_point_strength") or 0.0),
             "has_recent_change_point": bool(item.get("has_recent_change_point")),
-            "doc_count": len(doc_ids),
+            "doc_count": doc_count,
+            **({"raw_doc_count": len(doc_ids)}
+               if "independent_artifact_count" in item else {}),
             "source_count": source_count,
             "deduped_source_count": item.get("deduped_source_count", 0),
             "distinct_voices": item.get("distinct_voices", 0),
@@ -515,7 +532,11 @@ async def _rows(session: AsyncSession, sql: str, params: dict[str, Any]) -> list
 
 
 async def _fetch_posts(
-    session: AsyncSession, workspace_id: str | None, window_days: int, limit: int
+    session: AsyncSession,
+    workspace_id: str | None,
+    window_days: int,
+    limit: int,
+    source_reserve: int = 0,
 ) -> list[dict[str, Any]]:
     where = [
         "i.embedding_status = 'done'",
@@ -529,6 +550,35 @@ async def _fetch_posts(
     }
     if workspace_id:
         where.append("p.workspace_id = :workspace_id")
+    if source_reserve > 0:
+        params["source_reserve"] = source_reserve
+        return await _rows(
+            session,
+            f"""
+            WITH ranked AS (
+                SELECT p.id, p.workspace_id, p.source_id, p.content, p.published_at,
+                       COALESCE(p.relevance_score, 0) AS relevance_score,
+                       COALESCE(s.source_score, s.source_authority, 0) AS source_score,
+                       COALESCE(p.tags, '[]'::jsonb) AS tags,
+                       COALESCE(p.extra, '{{}}'::jsonb) AS extra,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY p.source_id ORDER BY p.published_at DESC, p.id DESC
+                       ) AS source_rank
+                FROM posts p
+                JOIN indexing_status i ON i.post_id = p.id
+                JOIN sources s ON s.id = p.source_id
+                WHERE {' AND '.join(where)} AND p.published_at >= :window_start
+            )
+            SELECT id, workspace_id, source_id, content, published_at,
+                   relevance_score, source_score, tags, extra
+            FROM ranked
+            ORDER BY CASE WHEN source_rank <= :source_reserve
+                          THEN source_rank ELSE :source_reserve + 1 END,
+                     published_at DESC, id DESC
+            LIMIT :limit
+            """,
+            params,
+        )
     return await _rows(
         session,
         f"""
@@ -728,10 +778,58 @@ async def _existing(
     )
 
 
+async def _existing_for_subgroups(
+    session: AsyncSession,
+    table: str,
+    workspace_id: str,
+    processed_doc_ids: set[str],
+    *,
+    columns: str,
+) -> list[dict[str, Any]]:
+    """Prior rows touching this exact cohort, regardless of detection age."""
+    if table not in {"trend_clusters", "emerging_signals"}:
+        raise ValueError("unsupported signal table")
+    if not processed_doc_ids:
+        return []
+    key_column = "cluster_key" if table == "trend_clusters" else "signal_key"
+    counterpart = "emerging_signals" if table == "trend_clusters" else "trend_clusters"
+    counterpart_key = "signal_key" if table == "trend_clusters" else "cluster_key"
+    rows = await _rows(
+        session,
+        f"""
+        SELECT {columns} FROM {table}
+        WHERE workspace_id = :workspace_id
+          AND (
+              doc_ids ?| CAST(:doc_ids AS text[])
+              OR {key_column} IN (
+                  SELECT {counterpart_key} FROM {counterpart}
+                  WHERE workspace_id = :workspace_id
+                    AND doc_ids ?| CAST(:doc_ids AS text[])
+              )
+          )
+        ORDER BY detected_at DESC
+        """,
+        {"workspace_id": workspace_id, "doc_ids": sorted(processed_doc_ids)},
+    )
+    for row in rows:
+        row["_subgroup_alias_overlap"] = not bool(
+            processed_doc_ids.intersection(row.get("doc_ids") or [])
+        )
+    return rows
+
+
 async def _cluster_settings(session: AsyncSession, workspace_id: str | None) -> dict[str, Any]:
     settings = get_settings()
     base = {
         "semantic_cluster_max_posts": int(_cfg(settings.semantic_cluster_max_posts, 400)),
+        "semantic_cluster_source_reserve": 0,
+        "trend_cluster_source_diversity_mode": "legacy",
+        "trend_cluster_subgroup_mode": "legacy",
+        "trend_cluster_subgroup_auto_promote": False,
+        "trend_cluster_practice_verification": "disabled",
+        "trend_cluster_practice_max_per_run": 20,
+        "trend_cluster_practice_max_seconds": 240,
+        "trend_cluster_require_pairwise_cohesion": False,
         "semantic_cluster_window_days": int(_cfg(settings.semantic_cluster_window_days, 7)),
         "semantic_dedupe_similarity_threshold": float(
             _cfg(settings.semantic_dedupe_similarity_threshold, 0.92)
@@ -824,6 +922,8 @@ def _semantic_identity(
     best_key, best_id, best_score = "", None, 0.0
     related: set[str] = set()
     for existing in existing_clusters:
+        if existing.get("workspace_id") != representative.workspace_id:
+            continue
         existing_doc_ids = set(existing.get("doc_ids") or [])
         title_terms = set(_terms(existing.get("title") or ""))
         overlap = len(doc_ids & existing_doc_ids)
@@ -953,6 +1053,7 @@ async def _upsert_signal(
                     CAST(:semantic_cluster_ids AS jsonb), CAST(:keywords AS jsonb), CAST(:explainability AS jsonb),
                     NULL, NOW(), NOW(), NOW()
                 ) ON CONFLICT (workspace_id, cluster_key) DO UPDATE SET
+                    pipeline = EXCLUDED.pipeline,
                     cluster_key = EXCLUDED.cluster_key, title = EXCLUDED.title, title_ru = EXCLUDED.title_ru,
                     insight = EXCLUDED.insight,
                     opportunity = EXCLUDED.opportunity, time_horizon = EXCLUDED.time_horizon, burst_score = EXCLUDED.burst_score,
@@ -979,7 +1080,7 @@ async def _upsert_signal(
                 "title": item["title"],
                 "title_ru": item.get("title_ru"),
                 "insight": item.get("insight")
-                or f"{len(item['doc_ids'])} материалов из {item['source_count']} источников.",
+                or f"{item.get('independent_artifact_count', len(item['doc_ids']))} материалов из {item['source_count']} источников.",
                 "opportunity": item.get("opportunity") or "",
                 "time_horizon": "near-term",
                 "burst_score": item["burst_score"],
@@ -997,7 +1098,7 @@ async def _upsert_signal(
                 "has_recent_change_point": item["has_recent_change_point"],
                 "signal_score": item["signal_score"],
                 "signal_stage": item["signal_stage"],
-                "doc_count": len(item["doc_ids"]),
+                "doc_count": item.get("independent_artifact_count", len(item["doc_ids"])),
                 "source_count": item["source_count"],
                 "deduped_source_count": item.get("deduped_source_count", 0),
                 "distinct_voices": item.get("distinct_voices", 0),
@@ -1350,10 +1451,15 @@ async def _load_semantic_state(
     )
     posts = _posts_from_docs(post_rows, await qdrant.fetch_documents(doc_ids))
     posts_by_id = {post.post_id: post for post in posts}
+    post_workspaces = {post["id"]: post["workspace_id"] for post in post_rows}
     loaded: list[dict[str, Any]] = []
     for row in rows:
+        if any(post_workspaces.get(doc_id) != row["workspace_id"] for doc_id in row.get("doc_ids") or []):
+            logger.warning("Skipping mixed or orphaned semantic cluster %s", row["id"] )
+            continue
         group_posts = [
-            posts_by_id[doc_id] for doc_id in row.get("doc_ids") or [] if doc_id in posts_by_id
+            posts_by_id[doc_id] for doc_id in row.get("doc_ids") or []
+            if doc_id in posts_by_id and posts_by_id[doc_id].workspace_id == row["workspace_id"]
         ]
         if not group_posts:
             continue
@@ -1642,6 +1748,64 @@ def _existing_signal_for(
     return rows[min(owners)] if owners else None
 
 
+def _pairwise_cohesion(
+    group: list[ClusterPost], similarity_threshold: float, max_gap_hours: int
+) -> dict[str, Any]:
+    """Проверка promotion, без изменения состава connected component.
+
+    Все пары должны проходить исходные cosine/time gates. Возвращаем первый
+    контрпример, а не выдаём его cosine за минимум всей группы.
+    Большие положительные группы проверяются блоками NumPy, без N×N матрицы.
+    """
+    result: dict[str, Any] = {
+        "enabled": True, "passed": True, "similarity_threshold": similarity_threshold,
+        "max_gap_hours": max_gap_hours,
+    }
+    ordered = sorted(group, key=lambda post: post.post_id)
+    if len(ordered) < 2:
+        return result
+    first = min(ordered, key=lambda post: post.published_at)
+    last = max(ordered, key=lambda post: post.published_at)
+    span_hours = (last.published_at - first.published_at).total_seconds() / 3600
+    result["group_span_hours"] = round(span_hours, 6)
+    if span_hours > max_gap_hours:
+        return {**result, "passed": False, "failure_reason": "time_span",
+                "witness_ids": [first.post_id, last.post_id]}
+
+    def failure(left: ClusterPost, right: ClusterPost, similarity: float) -> dict[str, Any]:
+        return {**result, "passed": False, "failure_reason": "pair_similarity",
+                "witness_ids": [left.post_id, right.post_id],
+                "witness_similarity": round(similarity, 6) if math.isfinite(similarity) else None}
+
+    if np is not None and len(ordered) >= 64:
+        vectors = np.asarray([post.vector for post in ordered], dtype=np.float64)
+        norms = np.linalg.norm(vectors, axis=1)
+        vectors = vectors / np.where(norms > 0, norms, 1.0)[:, None]
+        # Максимум около 8 MiB промежуточных cosine, даже для большой группы.
+        block_size = max(1, min(len(ordered), (8 * 1024 * 1024) // (8 * len(ordered))))
+        for start in range(0, len(ordered), block_size):
+            dots = vectors[start:start + block_size] @ vectors.T
+            for offset, values in enumerate(dots):
+                index = start + offset
+                tail = values[index + 1:]
+                candidates = np.flatnonzero(
+                    ~np.isfinite(tail) | (tail <= similarity_threshold + _COMPONENT_COSINE_EPS)
+                )
+                for candidate in candidates:
+                    other = index + 1 + int(candidate)
+                    # Тот же scalar oracle, что у _components на границе порога.
+                    similarity = _cos(ordered[index].vector, ordered[other].vector)
+                    if not math.isfinite(similarity) or similarity < similarity_threshold:
+                        return failure(ordered[index], ordered[other], similarity)
+        return result
+    for index, left in enumerate(ordered):
+        for right in ordered[index + 1:]:
+            similarity = _cos(left.vector, right.vector)
+            if not math.isfinite(similarity) or similarity < similarity_threshold:
+                return failure(left, right, similarity)
+    return result
+
+
 def _signal_results(
     semantic: list[dict[str, Any]],
     existing_trends: list[dict[str, Any]],
@@ -1650,10 +1814,63 @@ def _signal_results(
     *,
     signal_series_by_id: dict[str, list[dict[str, Any]]] | None = None,
     weak_snapshots_out: list[dict[str, Any]] | None = None,
+    rejected_trends_out: list[dict[str, Any]] | None = None,
+    subgroup_diagnostics_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    subgroup_mode = cluster_cfg.get("trend_cluster_subgroup_mode", "legacy")
+    if subgroup_mode not in {"legacy", "artifact_complete_link_v1"}:
+        raise ValueError(f"Unknown trend subgroup mode: {subgroup_mode}")
+    diversity_mode = cluster_cfg.get("trend_cluster_source_diversity_mode", "legacy")
+    if diversity_mode not in {"legacy", "artifact_simpson_v1"}:
+        raise ValueError(f"Unknown source diversity mode: {diversity_mode}")
+    unit_raw_posts: dict[str, list[ClusterPost]] = {}
+    unit_parent_ids: dict[str, set[str]] = {}
+    unit_embedding_post_ids: dict[str, str] = {}
+    if subgroup_mode == "artifact_complete_link_v1":
+        raw_posts = [post for item in semantic for post in item["posts"]]
+        artifacts = independent_artifact_groups(raw_posts)
+        parent_ids_by_doc: dict[str, set[str]] = defaultdict(set)
+        for item in semantic:
+            real_id = item.get("cluster_id") or _digest(item["cluster_key"], "semantic")
+            for post in item["posts"]:
+                parent_ids_by_doc[post.post_id].add(real_id)
+        embedding_posts = [
+            min(
+                group,
+                key=lambda post: (
+                    -min(len(post.content or ""), 2000),
+                    post.published_at,
+                    post.post_id,
+                ),
+            )
+            for group in artifacts
+        ]
+        representatives = [
+            replace(
+                group[0],
+                content=embedding.content,
+                vector=embedding.vector,
+                title=embedding.title,
+                tags=embedding.tags,
+            )
+            for group, embedding in zip(artifacts, embedding_posts)
+        ]
+        signal_semantic = _semantic_results(
+            representatives, [[post] for post in representatives], []
+        )
+        for item, artifact, embedding in zip(signal_semantic, artifacts, embedding_posts):
+            unit_id = _digest(f"{artifact[0].workspace_id}|{artifact[0].post_id}", "artifact")
+            item["cluster_id"] = unit_id
+            unit_raw_posts[unit_id] = artifact
+            unit_embedding_post_ids[unit_id] = embedding.post_id
+            unit_parent_ids[unit_id] = {
+                real_id for post in artifact for real_id in parent_ids_by_doc[post.post_id]
+            }
+    else:
+        signal_semantic = semantic
     trend_posts: list[ClusterPost] = []
     semantic_by_id: dict[str, dict[str, Any]] = {}
-    for item in semantic:
+    for item in signal_semantic:
         semantic_id = item.get("cluster_id") or _digest(item["cluster_key"], "semantic")
         item["cluster_id"] = semantic_id
         semantic_by_id[semantic_id] = item
@@ -1676,17 +1893,123 @@ def _signal_results(
                 item["centroid"],
             )
         )
-    groups = _components(
+    component_groups = _components(
         trend_posts,
         float(cluster_cfg["trend_cluster_similarity_threshold"]),
         int(cluster_cfg["trend_cluster_max_gap_hours"]),
     )
+    group_diagnostics: list[dict[str, Any] | None] = []
+    if subgroup_mode == "artifact_complete_link_v1":
+        groups = []
+        for parent_group in component_groups:
+            subgroups, diagnostic = coherent_candidates(
+                parent_group,
+                float(cluster_cfg["trend_cluster_similarity_threshold"]),
+                int(cluster_cfg["trend_cluster_max_gap_hours"]),
+            )
+            groups.extend(subgroups)
+            group_diagnostics.extend([diagnostic] * len(subgroups))
+            if subgroup_diagnostics_out is not None:
+                subgroup_diagnostics_out.append(diagnostic)
+    else:
+        groups = component_groups
+        group_diagnostics = [None] * len(groups)
+    subgroup_existing = []
+    if subgroup_mode == "artifact_complete_link_v1":
+        raw_to_unit = {
+            post.post_id: unit_id
+            for unit_id, artifact in unit_raw_posts.items()
+            for post in artifact
+        }
+
+        def identity_docs(doc_ids: list[str]) -> list[str]:
+            # New copies of one known artifact are one matching vote. Documents
+            # outside this run retain a separate raw namespace.
+            return sorted({
+                f"artifact:{raw_to_unit[doc_id]}" if doc_id in raw_to_unit
+                else f"raw:{doc_id}"
+                for doc_id in doc_ids
+            })
+
+        def identity_prior_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            """Add verified full-membership aliases only to identity matching."""
+            projected = []
+            for row in rows:
+                projected.append({**row, "doc_ids": identity_docs(row.get("doc_ids") or [])})
+                if row.get("workspace_id") != "design":
+                    continue
+                explainability = row.get("explainability") or {}
+                if isinstance(explainability, str):
+                    try:
+                        explainability = json.loads(explainability)
+                    except ValueError:
+                        continue
+                if not isinstance(explainability, dict):
+                    continue
+                practice = explainability.get("practice_change")
+                if not isinstance(practice, dict) or (
+                    practice.get("status") != "verified"
+                    or practice.get("version") != PRACTICE_VERSION
+                    or practice.get("workspace_id") != "design"
+                ):
+                    continue
+                alias = practice.get("candidate_doc_ids")
+                actual = row.get("doc_ids") or []
+                if (not isinstance(alias, list) or not alias
+                    or any(not isinstance(doc_id, str) or not doc_id for doc_id in alias)
+                    or len(set(alias)) != len(alias)
+                    or not set(actual) <= set(alias)):
+                    continue
+                projected.append({**row, "doc_ids": identity_docs(alias)})
+            return projected
+
+        subgroup_existing = assign_subgroup_identities(
+            [{"workspace_id": group[0].workspace_id,
+              "doc_ids": identity_docs([
+                  post.post_id for unit in group
+                  for post in unit_raw_posts[unit.post_id]
+              ])}
+             for group in groups],
+            identity_prior_rows(existing_trends),
+            identity_prior_rows(existing_emerging),
+        )
     existing_rows, existing_owner = _existing_signal_lookup(existing_trends, existing_emerging)
+    prior_trends_by_doc: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if rejected_trends_out is not None and (
+        subgroup_mode == "artifact_complete_link_v1"
+        or
+        diversity_mode == "artifact_simpson_v1"
+        or cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False)
+    ):
+        for row in existing_trends:
+            for doc_id in row.get("doc_ids") or []:
+                prior_trends_by_doc[(row["workspace_id"], doc_id)].add(row["id"])
+    if rejected_trends_out is not None and subgroup_mode == "artifact_complete_link_v1":
+        processed_ids = {post.post_id for artifact in unit_raw_posts.values() for post in artifact}
+        processed_workspaces = {post.workspace_id for artifact in unit_raw_posts.values()
+                                for post in artifact}
+        for row in existing_trends:
+            if row.get("workspace_id") in processed_workspaces and (
+                processed_ids.intersection(row.get("doc_ids") or [])
+                or row.get("_subgroup_alias_overlap")
+            ):
+                rejected_trends_out.append({
+                    "id": row["id"],
+                    "signal_key": row.get("cluster_key"),
+                    "reason": "subgroup_revalidation",
+                })
     stable, emerging = [], []
     signal_series_by_id = signal_series_by_id or {}
-    for group in groups:
+    for group_index, group in enumerate(groups):
         semantic_group = [semantic_by_id[item.post_id] for item in group]
-        doc_ids = sorted({doc_id for item in semantic_group for doc_id in item["doc_ids"]})
+        representative_posts = [post for item in semantic_group for post in item["posts"]]
+        if subgroup_mode == "artifact_complete_link_v1":
+            representative_posts.sort(key=lambda post: (post.published_at, post.post_id))
+        doc_ids = (
+            sorted({post.post_id for unit in group for post in unit_raw_posts[unit.post_id]})
+            if subgroup_mode == "artifact_complete_link_v1"
+            else sorted({doc_id for item in semantic_group for doc_id in item["doc_ids"]})
+        )
         source_ids = sorted(
             {source_id for item in semantic_group for source_id in item["source_ids"]}
         )
@@ -1710,6 +2033,39 @@ def _signal_results(
             ),
             4,
         )
+        diversity_details: dict[str, Any] = {"mode": "legacy"}
+        if subgroup_mode == "artifact_complete_link_v1" and diversity_mode == "artifact_simpson_v1":
+            # These representatives already correspond one-to-one with proven
+            # artifact units. Re-running title/URL dedup on a composite (earliest
+            # date + fullest title) can merge two distinct original artifacts.
+            counts = Counter(post.source_id for post in representative_posts)
+            total = sum(counts.values())
+            source_diversity = round(
+                1.0 - sum((count / total) ** 2 for count in counts.values()) if total else 0.0,
+                4,
+            )
+            diversity_details = {
+                "mode": "artifact_simpson_v1",
+                "unit": "exact_artifact_earliest_observed_feed",
+                "raw_post_count": len(doc_ids),
+                "artifact_count": total,
+                "artifact_source_distribution": dict(sorted(counts.items())),
+            }
+        elif diversity_mode == "artifact_simpson_v1":
+            source_diversity, diversity_details = artifact_source_balance([
+                ProvenancePost(post_id=post.post_id, source_id=post.source_id,
+                               published_at=post.published_at, url=post.url, title=post.title)
+                for item in semantic_group for post in item["posts"]
+            ])
+        pairwise_cohesion = (
+            _pairwise_cohesion(
+                group, float(cluster_cfg["trend_cluster_similarity_threshold"]),
+                int(cluster_cfg["trend_cluster_max_gap_hours"]),
+            )
+            if (subgroup_mode == "artifact_complete_link_v1"
+                or cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False))
+            else {"enabled": False, "passed": True}
+        )
         freshness_score = round(_freshness(last_seen), 4)
         evidence_strength = round(
             min(
@@ -1723,12 +2079,12 @@ def _signal_results(
         )
         recent_docs = sum(
             1
-            for item in semantic_group
-            for post in item["posts"]
+            for post in representative_posts
             if post.published_at >= datetime.now(UTC) - timedelta(days=7)
         )
         burst_score = round(
-            min(1.0, recent_docs / max(len(doc_ids), 1) + min(len(semantic_group), 4) * 0.08), 4
+            min(1.0, recent_docs / max(len(representative_posts) if subgroup_mode == "artifact_complete_link_v1" else len(doc_ids), 1)
+                + min(len(semantic_group), 4) * 0.08), 4
         )
         novelty_score = round(
             min(1.0, (len(set(keywords[:5])) / 5.0) * 0.5 + source_diversity * 0.5), 4
@@ -1739,8 +2095,10 @@ def _signal_results(
             + item.source_score
             + _freshness(item.published_at),
         )
-        existing = _existing_signal_for(
-            existing_rows, existing_owner, rep.workspace_id, doc_ids
+        existing = (
+            subgroup_existing[group_index]
+            if subgroup_mode == "artifact_complete_link_v1"
+            else _existing_signal_for(existing_rows, existing_owner, rep.workspace_id, doc_ids)
         )
         signal_key = (
             existing.get("cluster_key")
@@ -1748,21 +2106,27 @@ def _signal_results(
             else (
                 existing.get("signal_key")
                 if existing
-                else _digest(
-                    "|".join(
-                        [
-                            rep.workspace_id,
-                            " ".join(_terms(rep.title))[:120],
-                            ",".join(sorted(keywords[:5])),
-                        ]
-                    ),
-                    "signal",
+                else (
+                    _digest("|".join([rep.workspace_id, subgroup_mode, *doc_ids]), "signal")
+                    if subgroup_mode == "artifact_complete_link_v1"
+                    else _digest(
+                        "|".join([rep.workspace_id, " ".join(_terms(rep.title))[:120],
+                                  ",".join(sorted(keywords[:5]))]), "signal",
+                    )
                 )
             )
         )
         combined_series: dict[datetime, dict[str, Any]] = {}
-        for semantic_item in semantic_group:
-            for point in signal_series_by_id.get(semantic_item["cluster_id"], []):
+        if subgroup_mode == "artifact_complete_link_v1":
+            series_input = _series_rows_for_posts(
+                workspace_id=rep.workspace_id, entity_kind="subgroup",
+                entity_id=signal_key, posts=representative_posts,
+                bucket_hours=int(cluster_cfg["signal_short_window_hours"]),
+            )
+        else:
+            series_input = [point for semantic_item in semantic_group
+                            for point in signal_series_by_id.get(semantic_item["cluster_id"], [])]
+        for point in series_input:
                 bucket = combined_series.setdefault(
                     point["window_start"],
                     {
@@ -1830,8 +2194,10 @@ def _signal_results(
         signal_score = round(raw_signal_score * float(april_fools["score_multiplier"]), 4)
         stage = "weak"
         if (
-            len(semantic_group) >= int(cluster_cfg["trend_cluster_min_semantic_clusters"])
-            and len(doc_ids) >= int(cluster_cfg["trend_cluster_min_docs"])
+            pairwise_cohesion["passed"]
+            and len(semantic_group) >= int(cluster_cfg["trend_cluster_min_semantic_clusters"])
+            and (len(representative_posts) if subgroup_mode == "artifact_complete_link_v1" else len(doc_ids))
+            >= int(cluster_cfg["trend_cluster_min_docs"])
             and len(source_ids) >= int(cluster_cfg["signal_min_source_count"])
             and signal_score >= float(cluster_cfg["trend_cluster_stable_threshold"])
             and source_diversity >= float(cluster_cfg["trend_cluster_min_source_diversity"])
@@ -1839,7 +2205,8 @@ def _signal_results(
         ):
             stage = "stable"
         elif (
-            signal_score >= float(cluster_cfg["trend_cluster_emerging_threshold"])
+            pairwise_cohesion["passed"]
+            and signal_score >= float(cluster_cfg["trend_cluster_emerging_threshold"])
             and len(evidence) >= int(cluster_cfg["cluster_min_evidence_count"])
             and len(source_ids) >= int(cluster_cfg["signal_min_source_count"])
             and source_diversity >= float(cluster_cfg["trend_cluster_min_source_diversity"])
@@ -1856,6 +2223,13 @@ def _signal_results(
             stage = "fading"
         if stage in {"stable", "emerging"} and bool(april_fools["stage_blocked"]):
             stage = "weak"
+        proposed_stage = stage
+        promotion_held = (
+            subgroup_mode == "artifact_complete_link_v1"
+            and stage in {"stable", "emerging"}
+        )
+        if promotion_held:
+            stage = "weak"
         confidence = round(
             min(1.0, coherence_score * 0.45 + evidence_strength * 0.30 + source_diversity * 0.25), 4
         )
@@ -1870,6 +2244,39 @@ def _signal_results(
             and not bool(cluster_cfg.get("persist_weak_signals", True))
             and below_weak_gate
         )
+        promotion_block_reasons = []
+        if promotion_held:
+            promotion_block_reasons.append("subgroup_trend_evidence_unverified")
+        if not pairwise_cohesion["passed"]:
+            promotion_block_reasons.append("pairwise_cohesion")
+        if (
+            diversity_mode == "artifact_simpson_v1"
+            and source_diversity < float(cluster_cfg["trend_cluster_min_source_diversity"])
+        ):
+            promotion_block_reasons.append("source_diversity")
+        # Проверяем и подавленные weak-кандидаты: прежний stable не должен
+        # переживать отзыв только потому, что новый результат не сохраняется.
+        if (
+            rejected_trends_out is not None
+            and subgroup_mode == "legacy"
+            and stage != "stable"
+            and promotion_block_reasons
+        ):
+            # После слияния группа может наследовать несколько прежних stable.
+            # Отзываем все пересечения; retained_ids позднее защищает ID,
+            # который другая прошедшая проверку группа действительно обновила.
+            overlapping_ids: set[str] = set()
+            for doc_id in doc_ids:
+                overlapping_ids.update(prior_trends_by_doc.get((rep.workspace_id, doc_id), ()))
+            for trend_id in sorted(overlapping_ids):
+                rejected_trends_out.append({
+                    "id": trend_id,
+                    "signal_key": signal_key,
+                    "reason": ";".join(promotion_block_reasons),
+                    "source_diversity_score": source_diversity,
+                    "source_diversity_mode": diversity_mode,
+                    "pairwise_cohesion": pairwise_cohesion,
+                })
         if stage == "weak" and weak_snapshots_out is not None:
             # RSI Фаза 0: снимок weak-кандидата (в т.ч. подавленного) для ретро-петли.
             weak_snapshots_out.append(
@@ -1891,7 +2298,8 @@ def _signal_results(
                     "burst_score": burst_score,
                     "source_diversity": source_diversity,
                     "source_count": len(source_ids),
-                    "doc_count": len(doc_ids),
+                    "doc_count": (len(representative_posts)
+                                  if subgroup_mode == "artifact_complete_link_v1" else len(doc_ids)),
                     "velocity_score": temporal["velocity_score"],
                     "acceleration_score": temporal["acceleration_score"],
                     "keywords": keywords[:12],
@@ -1916,8 +2324,14 @@ def _signal_results(
             "signal_stage": stage,
             "signal_score": signal_score,
             "confidence": confidence,
-            "semantic_cluster_ids": sorted(item["cluster_id"] for item in semantic_group),
+            "semantic_cluster_ids": (
+                sorted({real_id for unit in group for real_id in unit_parent_ids[unit.post_id]})
+                if subgroup_mode == "artifact_complete_link_v1"
+                else sorted(item["cluster_id"] for item in semantic_group)
+            ),
             "doc_ids": doc_ids,
+            **({"independent_artifact_count": len(representative_posts)}
+               if subgroup_mode == "artifact_complete_link_v1" else {}),
             "source_ids": source_ids,
             "source_count": len(source_ids),
             **_provenance_fields(prov_trend, raw_source_count=len(source_ids)),
@@ -1944,8 +2358,36 @@ def _signal_results(
             "first_seen_at": first_seen,
             "last_seen_at": last_seen,
             "centroid": centroid,
-            "series_posts": [post for item in semantic_group for post in item["posts"]],
+            "series_posts": representative_posts,
             "explainability": {
+                **({"subgroup": {
+                    "mode": subgroup_mode,
+                    "proposed_stage": proposed_stage,
+                    "algorithm": group_diagnostics[group_index]["algorithm"],
+                    "parent_size": group_diagnostics[group_index]["parent_size"],
+                    "group_size": len(group),
+                    "independent_artifact_count": len(representative_posts),
+                    "raw_doc_count": len(doc_ids),
+                    "parent_semantic_ids": sorted({
+                        real_id for unit in group for real_id in unit_parent_ids[unit.post_id]
+                    }),
+                    "artifact_embedding_post_ids": dict(sorted(
+                        (unit_raw_posts[unit.post_id][0].post_id,
+                         unit_embedding_post_ids[unit.post_id])
+                        for unit in group
+                    )),
+                    "limit_exceeded": group_diagnostics[group_index]["limit_exceeded"],
+                    "truncated": group_diagnostics[group_index]["truncated"],
+                    "visited_states": group_diagnostics[group_index]["visited_states"],
+                    "enumerated_cliques": group_diagnostics[group_index]["enumerated_cliques"],
+                    "fallback_groups": group_diagnostics[group_index]["fallback_groups"],
+                    "max_states": group_diagnostics[group_index]["max_states"],
+                    "max_cliques": group_diagnostics[group_index]["max_cliques"],
+                    "max_component_size": group_diagnostics[group_index]["max_component_size"],
+                }} if subgroup_mode == "artifact_complete_link_v1" else {}),
+                "source_diversity": diversity_details,
+                "pairwise_cohesion": pairwise_cohesion,
+                "promotion_block_reasons": promotion_block_reasons,
                 "top_terms": merged_top_terms,
                 "top_concepts": keywords,
                 "source_distribution": Counter(ev["source_id"] for ev in evidence),
@@ -1997,6 +2439,74 @@ def _signal_results(
     return stable, emerging
 
 
+def revalidate_supported_practice(
+    item: dict[str, Any], verdict: dict[str, Any], posts: list[ClusterPost],
+    cfg: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Reapply existing subgroup gates to exactly the verified artifact units.
+
+    The verifier quotes the fullest text in each unit, while the trend series uses
+    its first observation. Retain every raw copy of a supported unit so dates and
+    source balance are computed by the normal signal pipeline.
+    """
+    if (item.get("workspace_id") != "design" or verdict.get("status") != "verified"
+            or cfg.get("trend_cluster_subgroup_mode") != "artifact_complete_link_v1"):
+        return None
+    evidence = verdict.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) < 2:
+        return None
+    supported_ids = [entry.get("doc_id") for entry in evidence if isinstance(entry, dict)]
+    if (len(supported_ids) != len(evidence)
+            or any(not isinstance(doc_id, str) or not doc_id for doc_id in supported_ids)
+            or len(set(supported_ids)) != len(supported_ids)):
+        return None
+
+    try:
+        document_ids = {doc["id"] for doc in candidate_documents(item, posts)}
+        wanted = set(item["doc_ids"])
+        selected = [post for post in posts if post.post_id in wanted and post.workspace_id == "design"]
+        artifacts = independent_artifact_groups(selected)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+    if not set(supported_ids) <= document_ids:
+        return None
+
+    supported_posts: list[ClusterPost] = []
+    covered_ids: set[str] = set()
+    for artifact in artifacts:
+        representatives = {post.post_id for post in artifact} & document_ids
+        if len(representatives) != 1:
+            return None
+        representative = next(iter(representatives))
+        if representative in supported_ids:
+            covered_ids.add(representative)
+            supported_posts.extend(artifact)
+    if covered_ids != set(supported_ids):
+        return None
+
+    # _signal_results owns the artifact representatives, complete-link groups,
+    # source balance, temporal series, score, and stage thresholds.
+    subset_semantic = _semantic_results(
+        supported_posts, [[post] for post in supported_posts], [],
+    )
+    # This is an assessment, not persistence: retain weak results so the gate
+    # can record why the verified subset did not meet promotion thresholds.
+    stable, emerging = _signal_results(
+        subset_semantic, [], [], {**cfg, "persist_weak_signals": True},
+    )
+    results = [*stable, *emerging]
+    if len(results) != 1 or set(results[0]["doc_ids"]) != {
+        post.post_id for post in supported_posts
+    }:
+        return None
+    result = results[0]
+    result["signal_key"] = item["signal_key"]
+    result["existing_id"] = item.get("existing_id")
+    result["workspace_id"] = item["workspace_id"]
+    result["semantic_cluster_ids"] = item.get("semantic_cluster_ids", [])
+    return result
+
+
 async def _lifecycle_updates(
     session: AsyncSession,
     workspace_id: str | None,
@@ -2046,7 +2556,7 @@ async def _lifecycle_updates(
     )
     await session.execute(
         text(
-            "UPDATE emerging_signals SET signal_stage = 'fading', updated_at = NOW() WHERE (CAST(:workspace_id AS text) IS NULL OR workspace_id = CAST(:workspace_id AS text)) AND id <> ALL(:touched) AND detected_at < NOW() - INTERVAL '7 days' AND signal_stage <> 'fading'"
+            "UPDATE emerging_signals SET signal_stage = 'fading', updated_at = NOW() WHERE (CAST(:workspace_id AS text) IS NULL OR workspace_id = CAST(:workspace_id AS text)) AND NOT starts_with(COALESCE(signal_key, ''), 'claim-evidence:') AND id <> ALL(:touched) AND detected_at < NOW() - INTERVAL '7 days' AND signal_stage <> 'fading'"
         ),
         {"workspace_id": workspace_id, "touched": list(touched_emerging)},
     )
@@ -2304,6 +2814,13 @@ def _thresholds_from_cfg(cluster_cfg: dict[str, Any]) -> dict[str, Any]:
         "stable_threshold": cluster_cfg["trend_cluster_stable_threshold"],
         "emerging_threshold": cluster_cfg["trend_cluster_emerging_threshold"],
         "min_source_diversity": cluster_cfg["trend_cluster_min_source_diversity"],
+        "source_diversity_mode": cluster_cfg.get("trend_cluster_source_diversity_mode", "legacy"),
+        "subgroup_mode": cluster_cfg.get("trend_cluster_subgroup_mode", "legacy"),
+        "subgroup_auto_promote": bool(cluster_cfg.get("trend_cluster_subgroup_auto_promote", False)),
+        "practice_verification": cluster_cfg.get("trend_cluster_practice_verification", "disabled"),
+        "practice_max_per_run": cluster_cfg.get("trend_cluster_practice_max_per_run", 20),
+        "practice_max_seconds": cluster_cfg.get("trend_cluster_practice_max_seconds", 240),
+        "require_pairwise_cohesion": cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False),
         "min_evidence_count": cluster_cfg["cluster_min_evidence_count"],
         "signal_short_window_hours": cluster_cfg["signal_short_window_hours"],
         "signal_baseline_window_days": cluster_cfg["signal_baseline_window_days"],
@@ -2358,6 +2875,13 @@ async def _persist_weak_snapshots(
         "weak_signal_min_source_diversity": cluster_cfg.get("weak_signal_min_source_diversity"),
         "weak_signal_min_source_count": cluster_cfg.get("weak_signal_min_source_count"),
         "persist_weak_signals": cluster_cfg.get("persist_weak_signals"),
+        "source_diversity_mode": cluster_cfg.get("trend_cluster_source_diversity_mode", "legacy"),
+        "subgroup_mode": cluster_cfg.get("trend_cluster_subgroup_mode", "legacy"),
+        "subgroup_auto_promote": bool(cluster_cfg.get("trend_cluster_subgroup_auto_promote", False)),
+        "practice_verification": cluster_cfg.get("trend_cluster_practice_verification", "disabled"),
+        "require_pairwise_cohesion": cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False),
+        "pairwise_similarity": cluster_cfg.get("trend_cluster_similarity_threshold"),
+        "pairwise_max_gap_hours": cluster_cfg.get("trend_cluster_max_gap_hours"),
     }
     thresholds_json = json.dumps(weak_thresholds, sort_keys=True, default=str)
     threshold_version = _digest(thresholds_json, "thr")
@@ -2440,16 +2964,21 @@ async def _enrich_stable_briefs(
         item.setdefault("title_ru", None)
         item.setdefault(
             "insight",
-            f"{len(item.get('doc_ids') or [])} материалов из "
+            f"{item.get('independent_artifact_count', len(item.get('doc_ids') or []))} материалов из "
             f"{int(item.get('source_count') or 0)} источников.",
         )
         item.setdefault("opportunity", "")
 
+    # Проверенный claim нельзя заменить непроверенной переформулировкой.
+    brief_candidates = [
+        item for item in stable
+        if item.get("explainability", {}).get("practice_change", {}).get("status") != "verified"
+    ]
     settings = get_settings()
-    if not stable or not bool(getattr(settings, "trend_brief_enabled", True)):
+    if not brief_candidates or not bool(getattr(settings, "trend_brief_enabled", True)):
         return
 
-    by_id = {_stable_signal_id(item): item for item in stable}
+    by_id = {_stable_signal_id(item): item for item in brief_candidates}
     existing = await _load_existing_briefs(session, list(by_id))
 
     pending: list[dict[str, Any]] = []
@@ -2573,23 +3102,40 @@ async def _run_signal_analysis_core(
         entity_kind="semantic",
         entity_ids=[item["cluster_id"] for item in semantic],
     )
-    # Only the four columns _signal_results actually reads: it matches a group to a
-    # prior signal by overlapping doc_ids and then takes the key and the id.
-    existing_trends = await _existing(
-        session,
-        "trend_clusters",
-        workspace_id,
-        int(cluster_cfg["trend_cluster_max_gap_hours"]),
-        columns="id, workspace_id, cluster_key, doc_ids",
-    )
-    existing_emerging = await _existing(
-        session,
-        "emerging_signals",
-        workspace_id,
-        int(cluster_cfg["trend_cluster_max_gap_hours"]),
-        columns="id, workspace_id, signal_key, doc_ids",
-    )
+    # Subgroup revalidation must see old signals touching the actually processed
+    # posts, even when their detected_at is older than the current gap window.
+    processed_doc_ids = {post.post_id for item in semantic for post in item.get("posts") or []}
+    if cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1":
+        if not workspace_id:
+            raise ValueError("subgroup mode requires one workspace_id")
+        existing_trends = await _existing_for_subgroups(
+            session, "trend_clusters", workspace_id, processed_doc_ids,
+            columns="id, workspace_id, cluster_key, doc_ids, explainability",
+        )
+        existing_emerging = await _existing_for_subgroups(
+            session, "emerging_signals", workspace_id, processed_doc_ids,
+            columns="id, workspace_id, signal_key, doc_ids, explainability",
+        )
+    else:
+        existing_trends = await _existing(
+            session, "trend_clusters", workspace_id,
+            int(cluster_cfg["trend_cluster_max_gap_hours"]),
+            columns="id, workspace_id, cluster_key, doc_ids",
+        )
+        existing_emerging = await _existing(
+            session, "emerging_signals", workspace_id,
+            int(cluster_cfg["trend_cluster_max_gap_hours"]),
+            columns="id, workspace_id, signal_key, doc_ids",
+        )
+    # У тезисов отдельный lifecycle. Совпадение документов не делает
+    # такую запись предшественником обычного кластера.
+    existing_emerging = [
+        row for row in existing_emerging
+        if not str(row.get("signal_key") or "").startswith("claim-evidence:")
+    ]
     weak_snapshots: list[dict[str, Any]] = []
+    rejected_trends: list[dict[str, Any]] = []
+    subgroup_diagnostics: list[dict[str, Any]] = []
     stable, emerging = _signal_results(
         semantic,
         existing_trends,
@@ -2597,7 +3143,34 @@ async def _run_signal_analysis_core(
         cluster_cfg,
         signal_series_by_id=series_by_semantic,
         weak_snapshots_out=weak_snapshots,
+        rejected_trends_out=rejected_trends,
+        subgroup_diagnostics_out=subgroup_diagnostics,
     )
+    practice_summary = {}
+    if workspace_id == "design" and (
+        cluster_cfg.get("trend_cluster_subgroup_mode") == "artifact_complete_link_v1"
+        and cluster_cfg.get("trend_cluster_practice_verification") == "grounded_change_v1"
+    ):
+        cache = []
+        for row in [*existing_trends, *existing_emerging]:
+            exp = row.get("explainability") or {}
+            if isinstance(exp, str):
+                exp = json.loads(exp)
+            if isinstance(exp, dict) and isinstance(exp.get("practice_change"), dict):
+                cache.append(exp["practice_change"])
+        practice_summary = await evaluate_candidates(
+            stable, emerging,
+            posts=[post for item in semantic for post in item.get("posts") or []],
+            cfg=cluster_cfg, cache=cache,
+            revalidator=revalidate_supported_practice,
+        )
+        promoted_keys = {
+            item["signal_key"] for item in [*stable, *emerging]
+            if item["signal_stage"] in {"stable", "emerging"}
+        }
+        weak_snapshots = [
+            snapshot for snapshot in weak_snapshots if snapshot["signal_key"] not in promoted_keys
+        ]
     touched_trends, touched_emerging = await _persist_signal_outputs(
         session,
         run_id=run_id,
@@ -2605,6 +3178,23 @@ async def _run_signal_analysis_core(
         stable=stable,
         emerging=emerging,
         cluster_cfg=cluster_cfg,
+    )
+    retired_emerging = (
+        await retire_subgroup_parents(
+            session, workspace_id, existing_emerging,
+            processed_doc_ids,
+            touched_emerging, run_id,
+        )
+        if cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1"
+        and workspace_id else 0
+    )
+    retracted_ids = (
+        await retract_trends(
+            session, workspace_id=workspace_id, run_id=run_id,
+            rejected=rejected_trends, retained_ids=touched_trends,
+        )
+        if rejected_trends and workspace_id
+        else []
     )
     weak_snapshots_captured = await _persist_weak_snapshots(
         session,
@@ -2614,6 +3204,7 @@ async def _run_signal_analysis_core(
     )
     quality = _metrics(semantic, stable, emerging, cluster_cfg)
     summary = {
+        **practice_summary,
         "stable_trends_created_or_updated": len(stable),
         "emerging_signals_created_or_updated": len(emerging),
         "change_points_detected": sum(
@@ -2626,6 +3217,14 @@ async def _run_signal_analysis_core(
             1 for item in stable if item.get("signal_stage") == "stable"
         ),
         "weak_snapshots_captured": weak_snapshots_captured,
+        "trends_retracted": len(retracted_ids),
+        **({"emerging_parents_retired": retired_emerging}
+           if cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1"
+           else {}),
+        **({"subgroup_components_truncated": sum(
+            1 for diagnostic in subgroup_diagnostics if diagnostic["truncated"]
+        )} if cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1"
+           else {}),
     }
     quality["change_points_detected"] = summary["change_points_detected"]
     return stable, emerging, summary, quality, touched_trends, touched_emerging
@@ -2642,6 +3241,7 @@ async def run_semantic_clustering(workspace_id: str | None = None) -> dict[str, 
         )
         await session.commit()
         qdrant_index = {"indexed": 0, "failed": 0, "skipped": 0}
+        qdrant_retracted = 0
         try:
             rows = await _fetch_posts(
                 session,
@@ -2651,6 +3251,7 @@ async def run_semantic_clustering(workspace_id: str | None = None) -> dict[str, 
                     int(cluster_cfg["trend_cluster_window_days"]),
                 ),
                 max(int(cluster_cfg["semantic_cluster_max_posts"]), 50),
+                source_reserve=max(0, int(cluster_cfg["semantic_cluster_source_reserve"])),
             )
             posts = _posts_from_docs(
                 rows, await qdrant.fetch_documents([row["id"] for row in rows])
@@ -2670,7 +3271,7 @@ async def run_semantic_clustering(workspace_id: str | None = None) -> dict[str, 
                     "semantic_clusters",
                     workspace_id,
                     int(cluster_cfg["semantic_cluster_archive_hours"]),
-                    columns="id, cluster_key, title, top_concepts, doc_ids",
+                    columns="id, workspace_id, cluster_key, title, top_concepts, doc_ids",
                 ),
             )
             semantic, merged_semantic = _merge_semantic_candidates(semantic, cluster_cfg)
@@ -2754,6 +3355,13 @@ async def run_semantic_clustering(workspace_id: str | None = None) -> dict[str, 
             qdrant_index = await _index_trend_clusters_in_qdrant(
                 qdrant, run_id=run_id, stable=stable
             )
+            if workspace_id and (
+                cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1"
+                or
+                cluster_cfg.get("trend_cluster_source_diversity_mode") == "artifact_simpson_v1"
+                or cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False)
+            ):
+                qdrant_retracted = await sync_retracted_trends(session, qdrant, workspace_id)
         except Exception as exc:
             # Логируем первопричину ДО попытки записи статуса: если запись сама
             # упадёт, исходное исключение иначе теряется безвозвратно.
@@ -2774,6 +3382,7 @@ async def run_semantic_clustering(workspace_id: str | None = None) -> dict[str, 
         "emerging_signals": len(emerging),
         "quality_metrics": quality,
         "qdrant_trend_clusters": qdrant_index,
+        "qdrant_retracted_trends": qdrant_retracted,
         "semantic_results": [
             {
                 "cluster_id": item["cluster_id"],
@@ -2837,6 +3446,7 @@ async def run_signal_analysis(workspace_id: str | None = None) -> dict[str, Any]
         # поэтому без них «ноль сигналов» неотличим от «генератор тем умер».
         missing_counters: dict[str, int] = {}
         qdrant_index = {"indexed": 0, "failed": 0, "skipped": 0}
+        qdrant_retracted = 0
         try:
             semantic = await _load_semantic_state(session, workspace_id, cluster_cfg, qdrant)
             touched_semantic = {item["cluster_id"] for item in semantic}
@@ -2889,6 +3499,13 @@ async def run_signal_analysis(workspace_id: str | None = None) -> dict[str, Any]
             qdrant_index = await _index_trend_clusters_in_qdrant(
                 qdrant, run_id=run_id, stable=stable
             )
+            if workspace_id and (
+                cluster_cfg.get("trend_cluster_subgroup_mode", "legacy") == "artifact_complete_link_v1"
+                or
+                cluster_cfg.get("trend_cluster_source_diversity_mode") == "artifact_simpson_v1"
+                or cluster_cfg.get("trend_cluster_require_pairwise_cohesion", False)
+            ):
+                qdrant_retracted = await sync_retracted_trends(session, qdrant, workspace_id)
         except Exception as exc:
             # См. комментарий в run_semantic_clustering: первопричина логируется
             # до любой recovery-записи.
@@ -2909,6 +3526,7 @@ async def run_signal_analysis(workspace_id: str | None = None) -> dict[str, Any]
         "emerging_signals": len(emerging),
         "missing_signals": len(missing_signals),
         "qdrant_trend_clusters": qdrant_index,
+        "qdrant_retracted_trends": qdrant_retracted,
         "quality_metrics": quality,
         "missing_signal_results": [
             {

@@ -1,0 +1,88 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'frontier_claim_discovery_failed{job="node-exporter"}'
+        values: '0 1+0x18 0+0x5'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertname="FrontierClaimDiscoveryFailed",alertstate="firing"})'
+        eval_time: 18m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertname="FrontierClaimDiscoveryFailed",alertstate="firing"}'
+        eval_time: 21m
+        exp_samples: []
+  - interval: 1m
+    input_series:
+      - series: 'frontier_redis_stream_oldest_pending_age_seconds{service="admin",stream="crawl",group="readers"}'
+        values: '3600+0x40'
+      - series: 'frontier_redis_stream_lag{service="admin",stream="crawl",group="readers"}'
+        values: '100+0x40'
+      - series: 'frontier_redis_stream_max_pending_idle_seconds{service="admin",stream="crawl",group="readers"}'
+        values: '7+0x19 2000+0x20'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertname="FrontierRedisStreamBacklogAgeHigh",alertstate="firing"})'
+        eval_time: 18m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertname="FrontierRedisStreamOldestPendingTooOld",alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'count(ALERTS{alertname="FrontierRedisStreamOldestPendingTooOld",alertstate="firing"})'
+        eval_time: 39m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertname="FrontierRedisStreamBacklogAgeHigh",alertstate="firing"}'
+        eval_time: 39m
+        exp_samples: []
+  - interval: 1m
+    input_series:
+      - series: 'frontier_llm_fallbacks_total{from_provider="openrouter",service="worker",task="vision",reason="openrouter_404",to_provider="polza"}'
+        values: '0+2x30'
+      - series: 'frontier_openrouter_vision_fallbacks_total{service="worker",reason="openrouter_404",to_provider="polza"}'
+        values: '0+2x30'
+      - series: 'frontier_llm_fallbacks_total{from_provider="openrouter",service="worker",task="summary",reason="openrouter_404",to_provider="polza"}'
+        values: '0+1x30'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierOpenRouterVisionFallbackBurst"})'
+        eval_time: 25m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierOpenRouterTextFallbackBurst",task="summary"})'
+        eval_time: 25m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertstate="firing",alertname="FrontierOpenRouterTextFallbackBurst",task="vision"}'
+        eval_time: 25m
+        exp_samples: []
+  # Длина постоянна. В 90-ю минуту поступила свежая запись взамен прежней.
+  - interval: 1m
+    input_series:
+      - series: 'frontier_redis_dlq_length{service="admin",stream="stream:posts:vision:dlq"}'
+        values: '1+0x210'
+      - series: 'frontier_redis_dlq_latest_entry_timestamp_seconds{service="admin",stream="stream:posts:vision:dlq"}'
+        values: '60+0x89 5400+0x29 7200+0x90'
+    promql_expr_test:
+      - expr: 'ALERTS{alertstate="firing",alertname="FrontierDlqNewEntry"}'
+        eval_time: 89m
+        exp_samples: []
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierDlqNewEntry"})'
+        eval_time: 91m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertstate="firing",alertname="FrontierDlqNewEntry"}'
+        eval_time: 181m
+        exp_samples: []
+      # Вторая запись в 120-ю минуту сохраняет тот же инцидент для напоминания.
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierDlqNewEntry"})'
+        eval_time: 151m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierDlqNotEmpty"})'
+        eval_time: 151m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertstate="firing",alertname="FrontierDlqArrivalCheckUnavailable"}'
+        eval_time: 151m
+        exp_samples: []
+  - interval: 1m
+    input_series:
+      - series: 'frontier_redis_dlq_length{service="admin",stream="stream:posts:vision:dlq"}'
+        values: '1+0x20'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertstate="firing",alertname="FrontierDlqArrivalCheckUnavailable"})'
+        eval_time: 20m
+        exp_samples: [{labels: '{}', value: 1}]

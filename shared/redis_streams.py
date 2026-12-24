@@ -22,6 +22,16 @@ DEFAULT_DLQ_STREAMS: tuple[str, ...] = (
     "stream:posts:vision:dlq",
 )
 
+# XINFO STREAM includes first/last entry payload in its normal reply. Keep that
+# reply inside Redis and return only the last generated ID to the scraper.
+_DLQ_LATEST_ID_SCRIPT = """
+local info = redis.call('XINFO', 'STREAM', KEYS[1])
+for i = 1, #info, 2 do
+    if info[i] == 'last-generated-id' then return info[i + 1] end
+end
+return '0-0'
+"""
+
 # Маска для перечисления ВСЕХ живых стримов, а не только четырёх известных.
 # Нужна детектору осиротевших продюсеров: стрим, в который пишут и который никто
 # не читает, по определению отсутствует в списке ожидаемых пар.
@@ -34,6 +44,32 @@ def _message_age_seconds(message_id: str) -> float:
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, time.time() - ts_ms / 1000.0)
+
+
+async def pending_times(client, stream: str, group: str, pending: int) -> tuple[float, float]:
+    """Возраст старейшей записи и максимальное время с последней выдачи.
+
+    XPENDING сортирует по ID публикации. После XCLAIM дольше всех может
+    ждать другая запись. Ограничиваем обход размером исходного снимка.
+    """
+    oldest = max_idle = 0.0
+    start = "-"
+    remaining = pending
+    while remaining > 0:
+        count = min(remaining, 256)
+        rows = await client.xpending_range(stream, group, start, "+", count)
+        if not rows:
+            if start == "-":
+                raise ValueError("pending changed during snapshot")
+            break
+        if start == "-":
+            oldest = _message_age_seconds(rows[0]["message_id"])
+        max_idle = max(max_idle, max(row["time_since_delivered"] for row in rows) / 1000)
+        if len(rows) < count:
+            break
+        remaining -= len(rows)
+        start = "(" + rows[-1]["message_id"]
+    return oldest, max_idle
 
 
 def _parse_stream_id(message_id: str) -> tuple[int, int] | None:
@@ -80,6 +116,7 @@ async def _collect_dlq_lengths(client, dlq_streams: tuple[str, ...]) -> list[dic
     """
     items: list[dict] = []
     for stream in dlq_streams:
+        latest_timestamp = 0.0
         try:
             length = int(await client.xlen(stream))
         except Exception:
@@ -87,7 +124,22 @@ async def _collect_dlq_lengths(client, dlq_streams: tuple[str, ...]) -> list[dic
             # ошибке связи, и тогда честнее показать 0 с пометкой, чем
             # промолчать: молчание уже один раз стоило инцидента.
             length = 0
-        items.append({"stream": stream, "length": length})
+        if length > 0:
+            try:
+                raw_id = await client.eval_ro(_DLQ_LATEST_ID_SCRIPT, 1, stream)
+                if isinstance(raw_id, bytes):
+                    raw_id = raw_id.decode("ascii")
+                parsed_id = _parse_stream_id(raw_id)
+                if parsed_id is not None:
+                    latest_timestamp = parsed_id[0] / 1000.0
+            except Exception:
+                # A stale last-entry timestamp must not masquerade as a new event.
+                pass
+        items.append({
+            "stream": stream,
+            "length": length,
+            "latest_entry_timestamp_seconds": latest_timestamp,
+        })
     return items
 
 
@@ -170,23 +222,13 @@ async def collect_redis_stream_snapshot(
             pending = int((matching_group or {}).get("pending") or 0)
             last_delivered_id = str((matching_group or {}).get("last-delivered-id") or "")
 
-            oldest_pending_age_seconds = 0.0
-            pending_items = []
             try:
-                if pending > 0:
-                    pending_items = await client.xpending_range(
-                        stream,
-                        expected_group,
-                        "-",
-                        "+",
-                        1,
-                    )
-            except Exception:
-                pending_items = []
-            if pending_items:
-                oldest_pending_age_seconds = _message_age_seconds(
-                    str(pending_items[0].get("message_id") or "")
+                oldest_pending_age_seconds, max_idle = await pending_times(
+                    client, stream, expected_group, pending
                 )
+            except Exception:
+                # Не выдаём ошибку чтения PEL за свежую доставку.
+                oldest_pending_age_seconds = max_idle = None
 
             consumers = []
             try:
@@ -208,7 +250,8 @@ async def collect_redis_stream_snapshot(
                     "group": expected_group,
                     "lag": lag,
                     "pending": pending,
-                    "oldest_pending_age_seconds": round(oldest_pending_age_seconds, 3),
+                    "oldest_pending_age_seconds": oldest_pending_age_seconds,
+                    "max_pending_idle_seconds": max_idle,
                     "last_delivered_id": last_delivered_id,
                     "consumers": consumers,
                 }

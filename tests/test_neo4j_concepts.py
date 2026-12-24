@@ -1,13 +1,14 @@
 """Integration tests for Neo4j concept graph upsert.
 
-Requires a running Neo4j instance. Set NEO4J_URL, NEO4J_USER, NEO4J_PASSWORD
-environment variables, or they will default to the docker-compose values.
-Tests are skipped if Neo4j is unreachable.
+Нужен изолированный Neo4j с APOC. Задайте NEO4J_TEST_URL для тестовой БД.
+При явно выбранном стенде ошибка подключения должна ломать прогон.
 
 Запуск только интеграционных тестов: ``pytest -m integration tests/test_neo4j_concepts.py``
 """
 import importlib.util
 import os
+from types import SimpleNamespace
+import uuid
 
 import pytest
 
@@ -18,45 +19,30 @@ pytestmark = pytest.mark.skipif(
     reason="neo4j driver missing: pip install neo4j",
 )
 
-NEO4J_URL = os.getenv("NEO4J_URL", "bolt://192.168.31.222:7687")
-NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
-
-TEST_WORKSPACE = "test-integration-ws"
-TEST_DOC = "test-doc-integration-1"
+TEST_WORKSPACE = f"test-integration-{uuid.uuid4().hex}"
+TEST_DOC = f"test-doc-{uuid.uuid4().hex}"
 
 
-@pytest.fixture(scope="module")
-async def neo4j_client():
-    """Create client and skip module if Neo4j unreachable."""
-    from unittest.mock import patch
+@pytest.fixture
+async def neo4j_client(monkeypatch):
+    """Каждый тест создаёт и закрывает драйвер в своём event loop."""
+    from worker.integrations import neo4j_client as graph
 
-    with patch.dict(os.environ, {
-        "NEO4J_URL": NEO4J_URL,
-        "NEO4J_USER": NEO4J_USER,
-        "NEO4J_PASSWORD": NEO4J_PASSWORD,
-        # Stub other required settings
-        "DATABASE_URL": "postgresql+asyncpg://x:x@localhost/x",
-        "REDIS_URL": "redis://localhost:6379",
-    }):
-        from shared.config import get_settings
-        from worker.integrations.neo4j_client import Neo4jFrontierClient
-
-        client = None
-        try:
-            get_settings.cache_clear()
-            client = Neo4jFrontierClient()
-            await client.driver.verify_connectivity()
-            yield client
-        except Exception as exc:
-            pytest.skip(f"Neo4j unreachable: {exc}")
-        finally:
-            if client is not None:
-                try:
-                    await client.close()
-                except Exception:
-                    pass
-            get_settings.cache_clear()
+    url = os.getenv("NEO4J_TEST_URL")
+    if not url:
+        pytest.skip("NEO4J_TEST_URL is not set")
+    settings = SimpleNamespace(
+        neo4j_url=url,
+        neo4j_user=os.getenv("NEO4J_TEST_USER", "neo4j"),
+        neo4j_password=os.getenv("NEO4J_TEST_PASSWORD", ""),
+    )
+    monkeypatch.setattr(graph, "get_settings", lambda: settings)
+    client = graph.Neo4jFrontierClient()
+    try:
+        await client.driver.verify_connectivity()
+        yield client
+    finally:
+        await client.close()
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +51,7 @@ async def cleanup(neo4j_client):
     async def _delete():
         async with neo4j_client.driver.session() as session:
             await (await session.run(
-                "MATCH (n) WHERE n.workspace_id = $ws OR n.id = $doc "
+                "MATCH (n) WHERE n.workspace_id = $ws OR n.id IN [$doc, $ws] "
                 "DETACH DELETE n",
                 ws=TEST_WORKSPACE, doc=TEST_DOC,
             )).consume()

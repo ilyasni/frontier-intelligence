@@ -205,16 +205,49 @@ class WormsoftAdapter:
     async def resolve_model(self, request: ProviderExecutionRequest) -> tuple[str, dict[str, Any]]:
         return str(request.model or "").strip(), {}
 
-    async def execute(self, request: ProviderExecutionRequest) -> GigaChatResponse:
-        return await self._text.chat(
-            system=request.system,
-            user=request.user,
-            task=request.task,
-            pro=request.pro,
-            model_override=request.model,
-            provider_override=self.provider_name,
-            max_tokens=request.max_tokens,
-        )
+    async def execute(self, request: ProviderExecutionRequest, *, admission=None) -> GigaChatResponse:
+        estimator = await self._runtime_estimator()
+        accounting = await self._accounting(estimator, request.model)
+        if accounting is not None:
+            accounting.admission = admission
+        try:
+            response = await self._text.chat(
+                system=request.system,
+                user=request.user,
+                task=request.task,
+                pro=request.pro,
+                model_override=request.model,
+                provider_override=self.provider_name,
+                max_tokens=request.max_tokens,
+                **({"accounting": accounting} if accounting else {}),
+            )
+        except Exception:
+            raise
+        return self._priced_response(response, request.model, estimator, accounting)
+
+    async def _accounting(self, estimator, model):
+        if estimator is None:
+            return None
+        from worker.wormsoft_accounting import WormsoftAccounting
+        return WormsoftAccounting(await self._guard._client(), estimator, model, self._settings)
+
+    async def _runtime_estimator(self):
+        if not getattr(self._settings, "wormsoft_runtime_profile_enabled", False):
+            return None
+        from shared.wormsoft_plan import load_wormsoft_estimator
+        return await load_wormsoft_estimator(await self._guard._client())
+
+    @staticmethod
+    def _priced_response(response, model, estimator, accounting=None):
+        if estimator is None:
+            return response
+        from dataclasses import replace
+        if not accounting.settled:
+            return replace(response, wormsoft_credit_cost=None, wormsoft_accounting_id=accounting.request_id,
+                           wormsoft_accounting_managed=True, wormsoft_credit_components={})
+        estimate = accounting.estimate
+        return replace(response, wormsoft_credit_cost=estimate.total_credits, wormsoft_accounting_id=accounting.request_id, wormsoft_accounting_managed=True,
+                       wormsoft_credit_components={"input": estimate.input_credits, "output": estimate.output_credits, "cache": estimate.cache_credits})
 
     async def vision(self, request: ProviderExecutionRequest) -> GigaChatResponse:
         image_bytes = request.image_bytes
@@ -225,12 +258,19 @@ class WormsoftAdapter:
                 category=ERROR_BAD_REQUEST,
                 retryable=False,
             )
-        return await self._text.vision(
-            image_bytes,
-            prompt=request.prompt,
-            model_override=request.model or None,
-            max_tokens=max(256, int(request.max_tokens or 1024)),
-        )
+        estimator = await self._runtime_estimator()
+        accounting = await self._accounting(estimator, request.model)
+        try:
+            response = await self._text.vision(
+                image_bytes,
+                prompt=request.prompt,
+                model_override=request.model or None,
+                max_tokens=max(256, int(request.max_tokens or 1024)),
+                **({"accounting": accounting} if accounting else {}),
+            )
+        except Exception:
+            raise
+        return self._priced_response(response, request.model, estimator, accounting)
 
     async def embed(self, request: ProviderExecutionRequest) -> list[float]:
         del request
@@ -264,6 +304,8 @@ class WormsoftAdapter:
         del actual_model
         if response is None:
             return None
+        if getattr(self._settings, "wormsoft_runtime_profile_enabled", False):
+            return response.wormsoft_credit_cost
         estimate = self._credit_estimator.try_estimate(
             requested_model=requested_model or response.requested_model,
             prompt_tokens=response.usage.prompt_tokens,
@@ -687,6 +729,8 @@ class GigaChatAdapter:
 
     async def discover_models(self) -> ModelCatalogSnapshot:
         embedding_model = str(self._settings.gigachat_embeddings_model or "").strip()
+        if getattr(self._settings, "embeddings_provider", "gigachat") == "cloudru":
+            embedding_model = ""
         return _synthetic_catalog(
             self.provider_name,
             [
@@ -774,3 +818,49 @@ class GigaChatAdapter:
     ) -> float | None:
         del requested_model, actual_model
         return _usage_cost_estimate(response)
+
+
+class CloudRuEmbeddingsAdapter:
+    """Embeddings-only provider; chat/vision cannot spill into Cloud.ru."""
+    provider_name = "cloudru"
+
+    def __init__(self, *, settings, client):
+        self._settings = settings
+        self._client = client
+
+    async def discover_models(self):
+        return _synthetic_catalog(self.provider_name, [{"model": self._settings.gigachat_embeddings_model,
+            "embeddings": True, "metadata": embedding_profile_for_model(self._settings.gigachat_embeddings_model)}])
+
+    async def check_health(self):
+        available = bool(self._settings.cloudru_embeddings_api_key.get_secret_value())
+        return ProviderStateSnapshot(provider=self.provider_name, available=available, ready=available,
+            health_status="configured" if available else "missing_credentials", key_present=available,
+            quota_pressure="unknown")
+
+    async def reserve_capacity(self, *, task_family, model):
+        valid = task_family == "embeddings" and model == self._settings.gigachat_embeddings_model
+        return valid, "ok" if valid else "cloudru_embedding_route_mismatch"
+
+    async def resolve_model(self, request):
+        return request.model, {}
+
+    async def embed(self, request):
+        if request.model != self._settings.gigachat_embeddings_model:
+            raise ValueError("Cloud.ru model mismatch")
+        return await self._client.embed(request.text, purpose=request.embedding_purpose)
+
+    async def execute(self, request):
+        raise ValueError("Cloud.ru adapter supports embeddings only")
+
+    async def vision(self, request):
+        raise ValueError("Cloud.ru adapter supports embeddings only")
+
+    async def record_result(self, *, receipt, error=None):
+        return None
+
+    def normalize_error(self, exc, *, model):
+        return _normalize_generic_error(self.provider_name, exc, model=model)
+
+    def estimate_cost(self, *, response, requested_model, actual_model):
+        return None

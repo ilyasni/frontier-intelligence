@@ -86,7 +86,7 @@ COMPOSE_YML = REPO_ROOT / "docker-compose.yml"
 
 # Серия, которую пишет note_searxng_request и читают правила Prometheus.
 SEARXNG_METRIC = "frontier_searxng_requests_total"
-# Правило «заземление полностью деградировало» — критическое, с notify: telegram.
+# Правило «заземление полностью деградировало» — критическое, с notify: ntfy.
 DEGRADED_ALERT = "FrontierSearxngNoSuccessfulQueries"
 # Env-переменная отпечатка движков: единственный инвалидатор кэша.
 FINGERPRINT_ENV = "SEARXNG_ENGINES_FINGERPRINT"

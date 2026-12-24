@@ -12,6 +12,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    FilterSelector,
     Fusion,
     FusionQuery,
     HnswConfigDiff,
@@ -627,6 +628,32 @@ class QdrantFrontierClient:
             wait=True,
         )
         return len(points)
+
+    async def delete_trend_clusters(
+        self, *, workspace_id: str, cluster_ids: list[str]
+    ) -> None:
+        """Remove withdrawn trends from this workspace's active collection."""
+        if not workspace_id or not workspace_id.strip():
+            raise ValueError("workspace_id is required")
+        ids = list(dict.fromkeys(str(value).strip() for value in cluster_ids if str(value).strip()))
+        if not ids:
+            return
+        await self._ensure_trends_runtime_ready()
+        for start in range(0, len(ids), 256):
+            await self.client.delete(
+                collection_name=self.trends_collection,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id)),
+                            FieldCondition(
+                                key="cluster_id", match=MatchAny(any=ids[start : start + 256])
+                            ),
+                        ]
+                    )
+                ),
+                wait=True,
+            )
 
     async def fetch_documents(self, doc_ids: list[str]) -> list[dict[str, Any]]:
         """Return vectors and payloads for a batch of doc_ids (order not preserved).

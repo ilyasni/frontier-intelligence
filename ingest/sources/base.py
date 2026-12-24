@@ -244,6 +244,9 @@ class StructuredSource(AbstractSource):
 
     async def fetch(self) -> list[PostParsedEvent]:
         checkpoint = self.checkpoint_cursor()
+        require_article_date = bool(
+            (self.config.get("parse") or {}).get("article_date_selector")
+        )
         self._seen_ids = list(checkpoint.get("seen_external_ids") or [])
         raw_items = await self.fetch_index()
         self._fetched_count = len(raw_items)
@@ -265,6 +268,11 @@ class StructuredSource(AbstractSource):
             if not self.matches_filters(item):
                 continue
             item = await self.hydrate_item(item)
+            if require_article_date and item.published_at is None:
+                reason = item.extra.get("published_date_source", "article_date_missing")
+                raise RuntimeError(
+                    f"[{self.source_id}] {reason} for {item.external_id}; checkpoint held"
+                )
             normalized_items.append(item)
 
         normalized_items.sort(key=lambda x: x.published_at or datetime.min.replace(tzinfo=UTC))
@@ -298,18 +306,41 @@ class StructuredSource(AbstractSource):
     async def hydrate_item(self, item: NormalizedSourceItem) -> NormalizedSourceItem:
         if not self.config.get("parse", {}).get("full_content") or not item.url:
             return item
-        article_selector = (self.config.get("parse") or {}).get("article_selector") or ""
+        parse_config = self.config.get("parse") or {}
+        article_selector = parse_config.get("article_selector") or ""
+        article_date_selector = parse_config.get("article_date_selector") or ""
+        date_kwargs = (
+            {
+                "article_date_selector": article_date_selector,
+                "article_date_format": parse_config.get("article_date_format") or "",
+            }
+            if article_date_selector
+            else {}
+        )
         try:
             hydrated = await fetch_url_content(
                 item.url,
                 timeout=self.request_timeout(),
                 article_selector=article_selector,
                 source_config=self.config,
+                **date_kwargs,
             )
         except Exception as exc:
             logger.warning("[%s] hydration failed for %s: %s", self.source_id, item.url, exc)
             item.extra["hydration_error"] = str(exc)
+            if article_date_selector:
+                item.published_at = None
+                item.extra["published_date_source"] = "hydration_failed"
             return item
+        if article_date_selector:
+            item.published_at = hydrated.get("published_at")
+            item.extra["published_date_source"] = hydrated.get(
+                "published_date_source", "article_date_missing"
+            )
+        if byline := hydrated.get("hf_byline"):
+            item.extra.update(byline)
+            if byline["authors"]:
+                item.author = ", ".join(byline["authors"])
         if hydrated.get("content"):
             item.content = hydrated["content"]
             item.summary = hydrated.get("summary") or item.summary
@@ -585,6 +616,8 @@ async def fetch_url_content(
     timeout: int = 20,
     article_selector: str = "",
     source_config: Mapping[str, Any] | None = None,
+    article_date_selector: str = "",
+    article_date_format: str = "",
 ) -> dict[str, Any]:
     async with build_httpx_client(
         source_config=source_config,
@@ -593,8 +626,57 @@ async def fetch_url_content(
     ) as client:
         response = await http_get_with_retries(client, url)
         data = html_to_text(response.text, article_selector=article_selector)
+        if (source_config or {}).get("parse", {}).get("hf_blog_authors"):
+            data["hf_byline"] = hf_blog_byline(response.text, str(response.url))
+        if article_date_selector:
+            data["published_at"], data["published_date_source"] = parse_article_date(
+                response.text, article_date_selector, article_date_format
+            )
         data["url"] = canonicalize_url(str(response.url))
         return data
+
+
+def hf_blog_byline(html: str, url: str) -> dict:
+    parsed = urlparse(url)
+    parts = parsed.path.strip("/").split("/")
+    if parsed.hostname != "huggingface.co" or parts[0] != "blog" or len(parts) < 2:
+        return {}
+    tag = BeautifulSoup(html, "lxml").select_one('[data-target="BlogAuthorsByline"]')
+    authors = []
+    if tag:
+        for row in json.loads(tag.get("data-props") or "{}").get("authors", []):
+            profile = row.get("author") or {}
+            name = profile.get("fullname") or profile.get("name")
+            if name and name not in authors:
+                authors.append(name)
+    return {"authors": authors, "publishing_account": parts[1] if len(parts) > 2 else "huggingface"}
+
+
+def parse_article_date(
+    html: str, selector: str, date_format: str = ""
+) -> tuple[datetime | None, str]:
+    """Read the article's time[datetime]; never infer publication from feed updates."""
+    try:
+        date_tag = BeautifulSoup(html, "lxml").select_one(selector)
+    except Exception:
+        return None, "article_date_invalid"
+    raw_date = str(
+        date_tag.get("datetime") or date_tag.get("content")
+        or date_tag.get_text(" ", strip=True) or ""
+    ).strip() if date_tag else ""
+    if not raw_date:
+        return None, "article_date_missing"
+    published_at = parse_datetime(raw_date)
+    if published_at is None and date_format:
+        try:
+            published_at = datetime.strptime(raw_date, date_format).replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            pass
+    if published_at is None:
+        return None, "article_date_invalid"
+    if published_at > datetime.now(UTC):
+        return None, "article_date_future"
+    return published_at, "article_datetime"
 
 
 def absolute_url(base_url: str, maybe_relative: str) -> str:

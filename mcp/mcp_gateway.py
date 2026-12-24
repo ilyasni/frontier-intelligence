@@ -453,6 +453,35 @@ async def get_pipeline_stats(
 
 
 @_guarded_tool(
+    description="Bounded Tab5 calendar of first detected trends and live enrichment status."
+)
+async def get_display_dashboard(
+    days: int = 28,
+    workspaces: list[str] | None = None,
+) -> dict:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.post(
+            f"{REST_BASE}/tools/get_display_dashboard",
+            json={"days": days, "workspaces": workspaces or ["design", "ai_trends", "auto_hmi"]},
+        )
+        return _finish(r)
+
+
+@_guarded_tool(description="Paginated active signal cards for the Tab5 display.")
+async def get_display_feed(
+    workspaces: list[str] | None = None,
+    limit: int = 16,
+    offset: int = 0,
+) -> dict:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.post(
+            f"{REST_BASE}/tools/get_display_feed",
+            json={"workspaces": workspaces or ["design", "ai_trends", "auto_hmi"], "limit": limit, "offset": offset},
+        )
+        return _finish(r)
+
+
+@_guarded_tool(
     description="Get a compact workspace overview with summary counts, top sources, recent posts, and clusters."
 )
 async def get_workspace_overview(

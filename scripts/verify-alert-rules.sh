@@ -29,7 +29,9 @@ WORK=/tmp/frontier-alert-rule-check
 RULES="$PROJECT_DIR/prometheus/alerts.yml"
 TESTS="$PROJECT_DIR/prometheus/alerts.test.yml"
 
-for path in "$RULES" "$TESTS"; do
+NOTIFICATION_TESTS="$PROJECT_DIR/prometheus/notification-events.test.yml"
+
+for path in "$RULES" "$TESTS" "$NOTIFICATION_TESTS"; do
     if [ ! -f "$path" ]; then
         echo "missing $path" >&2
         exit 1
@@ -48,12 +50,14 @@ docker exec "$CONTAINER" mkdir -p "$WORK" </dev/null
 docker cp "$RULES" "$CONTAINER:$WORK/alerts.yml"
 docker cp "$TESTS" "$CONTAINER:$WORK/alerts.test.yml"
 
+docker cp "$NOTIFICATION_TESTS" "$CONTAINER:$WORK/notification-events.test.yml"
+
 echo "== promtool check rules =="
 docker exec "$CONTAINER" promtool check rules "$WORK/alerts.yml" </dev/null
 
 echo
 echo "== promtool test rules =="
-docker exec -w "$WORK" "$CONTAINER" promtool test rules alerts.test.yml </dev/null
+docker exec -w "$WORK" "$CONTAINER" promtool test rules alerts.test.yml notification-events.test.yml </dev/null
 
 docker exec "$CONTAINER" rm -rf "$WORK" </dev/null
 echo

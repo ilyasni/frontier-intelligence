@@ -27,6 +27,13 @@ tests:
   - interval: 1m
     name: "dateless ratio: скачок будит, известное состояние молчит"
     input_series:
+      # Для справочника дата публикации по контракту необязательна, даже при скачке.
+      - series: 'frontier_source_dateless_ratio{source_id="static_manual",workspace="ai_research",source_type="web",window="7d",date_policy="undated_reference"}'
+        values: '1+0x200'
+      - series: 'frontier_source_dateless_ratio{source_id="static_manual",workspace="ai_research",source_type="web",window="prior",date_policy="undated_reference"}'
+        values: '0+0x200'
+      - series: 'frontier_source_posts_in_window{source_id="static_manual",workspace="ai_research",source_type="web",window="7d",date_policy="undated_reference"}'
+        values: '20+0x200'
       # 1. Новый источник, рождённый без дат. Ровно случай
       #    auto_web_ieee_spectrum_autonomous 05.08.2026: 33 поста подряд,
       #    published_at NULL у всех, source_runs success. ЕДИНСТВЕННЫЙ, кто
@@ -109,6 +116,7 @@ tests:
               workspace: auto_hmi
               source_type: web
             exp_annotations:
+              action: "Сверьте дату в исходном документе с published_at. При расхождении проверьте парсер указанного источника."
               summary: "Источник web_new_scrape перестал отдавать дату публикации"
               description: "За последние 7 суток доля постов без published_at у web_new_scrape (auto_hmi, тип web) выше половины, и это скачок на 100% против всей предыдущей истории источника. Такие посты сохраняются и находятся поиском, но выборка кластеризации требует published_at IS NOT NULL — значит весь этот материал не попадёт ни в кластеры, ни в тренды. Проверь date_selector источника в config/sources.yml (перевёрстка сайта ломает селектор молча) либо переведи источник на RSS, как сделано с auto_web_ieee_spectrum_autonomous 16.08.2026."
 
@@ -189,6 +197,7 @@ tests:
               instance: tight
               job: node-exporter
             exp_annotations:
+              action: "Проверьте свободную квоту бакета и доставку последнего бэкапа до удаления старых копий."
               summary: "Ночной пик занятости бакета подошёл к квоте"
               description: "Пик за сутки 93.13% квоты. Отказ наступит в момент ночной заливки, когда прочее + вчерашний + сегодняшний комплект перерастут квоту, — запас до 100% и есть оставшееся время. Разбор наполнения: docker run --rm --env-file .env <worker-образ> python /scripts/s3_bucket_usage.py. Уменьшить комплект: снимать снапшот dense_2560 реже ежедневного (он 55% веса) либо поднять квоту бакета. Результат проверять только через S3_POLL_MIN_INTERVAL=0 bash scripts/export-backup-metrics.sh — иначе 6-часовой кэш покажет старое число."
       # То же самое для предупредительного порога. 84.53% против 0.85 — это
@@ -357,7 +366,8 @@ tests:
               service: worker
               notify: ntfy
             exp_annotations:
-              summary: "Wormsoft account reached its credit hard threshold"
+              action: "Откройте лимиты Wormsoft в Frontier. Сверьте текущее окно, время сброса и задания, ушедшие на платный резерв."
+              summary: "Расход в текущем окне Wormsoft достиг установленного порога"
               description: "Account-wide Wormsoft usage stayed above the configured hard threshold for 10 minutes (ratio=0.96). Expect local throttling or fallback unless the credit window resets soon."
 
   - interval: 1m
@@ -446,7 +456,8 @@ tests:
               task: concepts
               reason: wormsoft_timeout
             exp_annotations:
-              summary: "Wormsoft fallback traffic is spiking"
+              action: "Проверьте причину переключения и результат заданий. Если резерв справился, сверьте его расход в дневном отчёте."
+              summary: "Участились переключения с Wormsoft на резерв"
               description: "Wormsoft provider fallbacks for worker/concepts (reason=wormsoft_timeout) increased by 150 in 15 minutes. Check Wormsoft availability, timeout profile, or model routing."
           - exp_labels:
               severity: warning
@@ -455,7 +466,8 @@ tests:
               task: relevance
               reason: guard_unavailable
             exp_annotations:
-              summary: "Wormsoft fallback traffic is spiking"
+              action: "Проверьте причину переключения и результат заданий. Если резерв справился, сверьте его расход в дневном отчёте."
+              summary: "Участились переключения с Wormsoft на резерв"
               description: "Wormsoft provider fallbacks for worker/relevance (reason=guard_unavailable) increased by 150 in 15 minutes. Check Wormsoft availability, timeout profile, or model routing."
 
   # FrontierClusterArtifactSplitRising — заведено 30.09.2026.
@@ -531,3 +543,41 @@ tests:
             exp_annotations:
               summary: "Один материал стал чаще разъезжаться по кластерам у ai_research"
               description: "Доля одинаковых артефактов (общий канонический URL или один заголовок в пределах 72ч), попавших в разные семантические кластеры, выросла в полтора раза против собственной базовой линии за пять суток (джоб semantic_clusters), и прирост числа таких групп превышает три сигмы пуассоновского шума. Два часа в правиле — предпусковой дебаунс, а не длительность роста. Смотри semantic_dedupe_similarity_threshold, semantic_dedupe_max_gap_hours и не сменилась ли модель эмбеддингов."
+
+  - name: wormsoft-reservations
+    interval: 1m
+    input_series:
+      - series: 'up{job="worker",instance="a"}'
+        values: '1x20'
+      - series: 'frontier_wormsoft_reservation_count{job="worker",instance="a",state="pending"}'
+        values: '8x20'
+      - series: 'frontier_wormsoft_reservation_count{job="worker",instance="a",state="orphan"}'
+        values: '0x6 2x13'
+      - series: 'frontier_wormsoft_reservation_observed_timestamp_seconds{job="worker",instance="a"}'
+        values: '0+60x12 720x7'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FrontierWormsoftReservationUnresolved
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FrontierWormsoftReservationUnresolved
+        exp_alerts:
+          - exp_labels: {severity: warning, service: worker, notify: ntfy}
+            exp_annotations:
+              summary: "Остались неподтверждённые резервы Wormsoft"
+              description: "Более пяти минут есть незакрытые попытки или резервы с неизвестной стоимостью."
+              action: "Сверьте request_id с журналом и балансом. Не снимайте резерв без подтверждения."
+      - eval_time: 20m
+        alertname: FrontierWormsoftReservationUnresolved
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FrontierWormsoftReservationMonitorStale
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FrontierWormsoftReservationMonitorStale
+        exp_alerts:
+          - exp_labels: {severity: warning, service: worker, notify: ntfy}
+            exp_annotations:
+              summary: "Нет актуального снимка резервов Wormsoft"
+              description: "Worker доступен, но свежие данные о резервах из Redis отсутствуют."
+              action: "Проверьте журнал worker и чтение резервов из Redis."

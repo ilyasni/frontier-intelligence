@@ -671,7 +671,7 @@ def default_routing_policy_v2(
 
     embeddings_candidates = [
         RoutingCandidate(
-            provider=PROVIDER_GIGACHAT,
+            provider=normalize_provider(getattr(settings, "embeddings_provider", "gigachat")),
             model=str(
                 getattr(settings, "gigachat_embeddings_model", "EmbeddingsGigaR")
                 or "EmbeddingsGigaR"
@@ -768,9 +768,7 @@ def refresh_policy_candidate_models_from_derived(
             "vision_generation": _refresh_family_candidate_models(
                 stored.vision_generation, derived.vision_generation
             ),
-            "embeddings": _refresh_family_candidate_models(
-                stored.embeddings, derived.embeddings
-            ),
+            "embeddings": stored.embeddings.model_copy(update={"candidates": derived.embeddings.candidates}),
         }
     )
 

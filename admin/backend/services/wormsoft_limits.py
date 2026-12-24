@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -85,8 +86,18 @@ async def _store_snapshot(payload: dict[str, Any]) -> None:
     client = aioredis.from_url(settings.redis_url, decode_responses=True)
     try:
         await client.set(_CACHE_KEY, json.dumps(payload))
+        if payload.get("pricing") and not payload.get("errors", {}).get("pricing"):
+            from shared.wormsoft_plan import PRICING_KEY
+            from worker.wormsoft_credit_estimator import WormsoftCreditEstimator
+            WormsoftCreditEstimator(rates_by_model=payload["pricing"], include_defaults=False)
+            await client.set(PRICING_KEY, json.dumps({"pricing": payload["pricing"], "fetched_at": payload["fetched_at"]}))
     finally:
         await client.aclose()
+    try:
+        from admin.backend.services.wormsoft_plan import sync_selected_catalog
+        await sync_selected_catalog(payload)
+    except Exception:
+        logging.getLogger(__name__).exception("wormsoft_selected_plan_sync_failed")
 
 
 async def _load_cached_snapshot() -> dict[str, Any] | None:
@@ -137,7 +148,7 @@ async def fetch_wormsoft_limits() -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {settings.wormsoft_api_key}"}
     urls = {
         "plans": f"{origin}/api/user-connector/subscription-limits",
-        "pricing": f"{origin}/api/money/token-pricing",
+        "pricing": f"{origin}/api/public/pricing",
     }
     errors: dict[str, str] = {}
     raw_plans: Any = None
@@ -146,7 +157,7 @@ async def fetch_wormsoft_limits() -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=20.0) as client:
             plan_resp, pricing_resp = await asyncio.gather(
                 client.get(urls["plans"], headers=headers),
-                client.get(urls["pricing"], headers=headers),
+                client.get(urls["pricing"]),
                 return_exceptions=True,
             )
     except Exception as exc:
@@ -205,8 +216,8 @@ async def fetch_wormsoft_limits() -> dict[str, Any]:
         "fetched_at": time.time(),
         "errors": errors,
         "alerting_note": (
-            "Wormsoft does not publish an account-level remaining-credit endpoint here; "
-            "monitor 429 bursts and fallback spikes for live limit pressure."
+            "Runtime admission reads the fresh /api/v1/account/limits balance; "
+            "local rolling usage remains an estimate; unknown outcomes are audited separately."
         ),
     }
     if available:

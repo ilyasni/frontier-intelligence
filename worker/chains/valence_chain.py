@@ -9,6 +9,7 @@ from pydantic.fields import FieldInfo
 from shared.config import get_settings
 from shared.metrics import note_llm_fallback
 from worker.gigachat_client import GigaChatClient, GigaChatResponse
+from shared.wormsoft_http import CapacityWait
 from worker.llm_json import parse_llm_json_object
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,8 @@ class ValenceChain:
                 "error": "",
             }
             return result
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.info("Valence chain primary attempt failed, escalating: %s", exc)
             if not self._setting_bool("gigachat_escalation_enabled", True):
@@ -218,6 +221,8 @@ class ValenceChain:
                 "error": "",
             }
             return result
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.warning("Valence chain failed after escalation: %s", exc)
             self.last_meta = {

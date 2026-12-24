@@ -416,10 +416,14 @@ class ProviderBudgetManager:
         provider: str,
         credits: float,
         window_seconds: int,
+        request_id: str = "",
     ) -> float:
         redis = await self._client()
         if redis is None:
             raise RuntimeError("credit window requires Redis")
+        if provider == PROVIDER_WORMSOFT and getattr(self._settings, "wormsoft_runtime_profile_enabled", False):
+            from shared.wormsoft_credit_ledger import credit_usage
+            return await credit_usage(redis, window_seconds=window_seconds, credits=credits, request_id=request_id)
         size = self._credit_window_size(window_seconds)
         key = self._credit_window_key(provider, window_seconds=size)
         total_key = self._credit_window_total_key(key)
@@ -455,6 +459,9 @@ class ProviderBudgetManager:
         redis = await self._client()
         if redis is None:
             raise RuntimeError("credit window requires Redis")
+        if provider == PROVIDER_WORMSOFT and getattr(self._settings, "wormsoft_runtime_profile_enabled", False):
+            from shared.wormsoft_credit_ledger import credit_usage
+            return await credit_usage(redis, window_seconds=window_seconds)
         size = self._credit_window_size(window_seconds)
         key = self._credit_window_key(provider, window_seconds=size)
         total_key = self._credit_window_total_key(key)

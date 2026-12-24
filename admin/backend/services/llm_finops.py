@@ -57,6 +57,16 @@ def _openrouter_free_requests(costs: list[CostAggregateState]) -> int:
 async def fetch_llm_finops_snapshot() -> dict[str, Any]:
     providers = [PROVIDER_WORMSOFT, PROVIDER_OPENROUTER, PROVIDER_POLZA, PROVIDER_GIGACHAT]
     settings = get_settings()
+    from shared.wormsoft_plan import load_wormsoft_plan
+    profile = await load_wormsoft_plan(get_client(), settings, service_name="admin")
+    window_seconds = profile.window_seconds if profile else int(settings.wormsoft_credit_window_seconds)
+    history = None
+    if profile:
+        from shared.wormsoft_credit_ledger import credit_history
+        try:
+            history = await credit_history(get_client(), window_seconds=window_seconds)
+        except Exception:
+            history = {"complete": False, "error": "history_unavailable"}
     budget_manager = ProviderBudgetManager(redis=get_client(), settings=settings)
     wormsoft_window_usage: float | None = None
     try:
@@ -68,7 +78,7 @@ async def fetch_llm_finops_snapshot() -> dict[str, Any]:
         try:
             wormsoft_window_usage = await budget_manager.credit_window_usage(
                 provider=PROVIDER_WORMSOFT,
-                window_seconds=int(settings.wormsoft_credit_window_seconds),
+                window_seconds=window_seconds,
             )
         except Exception:
             logger.warning("wormsoft_finops_credit_window_read_failed", exc_info=True)
@@ -160,8 +170,7 @@ async def fetch_llm_finops_snapshot() -> dict[str, Any]:
             )
         elif provider == PROVIDER_WORMSOFT:
             plans = list(wormsoft_limits.get("plans") or [])
-            published_limit = float(settings.wormsoft_credit_window_limit or 0.0)
-            window_seconds = int(settings.wormsoft_credit_window_seconds or 0)
+            published_limit = profile.credit_limit if profile else float(settings.wormsoft_credit_window_limit or 0.0)
             active_plan = next(
                 (
                     item
@@ -186,13 +195,15 @@ async def fetch_llm_finops_snapshot() -> dict[str, Any]:
                 status = "quota_exhausted"
             elif utilization is not None and utilization >= 0.8:
                 status = "near_cap"
+            if history and not history["complete"]:
+                status = "history_incomplete"
             reconciliation = reconciliation.model_copy(
                 update={
                     "status": status,
                     "published_limit": published_limit or None,
                     "published_usage": estimated_usage,
                     "published_remaining": max(0.0, published_limit - estimated_usage)
-                    if estimated_usage is not None and published_limit > 0.0
+                    if estimated_usage is not None and published_limit > 0.0 and (history is None or history["complete"])
                     else None,
                     "gap_kind": "wormsoft_estimated_window_credits",
                     "unit": "credits",
@@ -207,6 +218,8 @@ async def fetch_llm_finops_snapshot() -> dict[str, Any]:
                         "matched_active_plan": active_plan,
                         "estimated_utilization": utilization,
                         "snapshot_status": str(wormsoft_limits.get("status") or ""),
+                        "active_profile": profile.model_dump() if profile else None,
+                        "history": history,
                     },
                     "refreshed_at": float(wormsoft_limits.get("fetched_at") or reconciliation.refreshed_at or time.time()),
                 }

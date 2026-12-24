@@ -9,6 +9,7 @@ from worker.tasks.enrichment_task import EnrichmentTask
 from worker.tasks.reindex_task import ReindexTask
 from worker.tasks.vision_task import VisionTask
 from shared.metrics import start_metrics_server
+from worker.wormsoft_monitor import monitor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,7 +24,7 @@ async def main():
     reindex = ReindexTask()
     vision = VisionTask()
     try:
-        tasks = [enrichment.run_loop(), reindex.run_loop(), vision.run_loop()]
+        tasks = [enrichment.run_loop(), reindex.run_loop(), vision.run_loop(), monitor()]
         await asyncio.gather(*tasks)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass

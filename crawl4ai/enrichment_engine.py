@@ -7,7 +7,7 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
-from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
+from urllib.parse import urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -101,6 +101,7 @@ log = structlog.get_logger()
 
 CACHE_TTL = 3600           # 1 hour
 MAX_CONCURRENT = 3
+MAX_BROWSER_PAGES_PER_CONTEXT = 16
 RATE_LIMIT_PER_HOST = 10   # requests/min
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 USER_AGENT = "FrontierIntelligence/1.0 (RSS/Web enrichment)"
@@ -125,6 +126,7 @@ class EnrichmentEngine:
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._browser_context: Optional[BrowserContext] = None
+        self._browser_pages = 0
 
     async def start(self):
         self._session = aiohttp.ClientSession(
@@ -157,6 +159,7 @@ class EnrichmentEngine:
         self._browser_context = None
         self._browser = None
         self._playwright = None
+        self._browser_pages = 0
         for name, obj, method in (
             ("context", context, "close"),
             ("browser", browser, "close"),
@@ -177,9 +180,8 @@ class EnrichmentEngine:
         return self._session
 
     def _normalize_url(self, url: str) -> str:
-        parsed = urlparse(url.lower())
-        sorted_query = urlencode(sorted(parse_qs(parsed.query, keep_blank_values=True).items()), doseq=True)
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, sorted_query, ""))
+        # Регистр пути, значения и порядок параметров могут менять документ.
+        return urlparse(url)._replace(fragment="").geturl()
 
     def _url_hash(self, url: str) -> str:
         return hashlib.sha256(self._normalize_url(url).encode()).hexdigest()
@@ -229,8 +231,8 @@ class EnrichmentEngine:
     async def _cache_set(self, key: str, data: dict):
         try:
             await self._redis.setex(key, CACHE_TTL, json.dumps(data, default=str))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Crawl cache write failed", error_type=type(exc).__name__)
 
     async def _check_rate_limit(self, url: str) -> bool:
         host = urlparse(url).netloc
@@ -266,10 +268,15 @@ class EnrichmentEngine:
         return self._browser_context
 
     async def _browser_fetch(self, url: str) -> tuple[int, bytes]:
+        # Chromium retains renderer processes after page.close() in a long-lived
+        # context. Recreate it before their memory reaches the container limit.
+        if self._browser_pages >= MAX_BROWSER_PAGES_PER_CONTEXT:
+            await self.reset_browser()
         context = await self._ensure_browser_context()
         page: Optional[Page] = None
         try:
             page = await context.new_page()
+            self._browser_pages += 1
             response = await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
             await page.wait_for_timeout(4_000)
             html = await page.content()
@@ -437,7 +444,9 @@ class EnrichmentEngine:
                 return None
 
             url_hash = self._url_hash(url)
-            cache_key = f"crawl4ai:enrichment:{url_hash}"
+            # Результат содержит ссылки на S3-объекты конкретного workspace.
+            namespace = f"crawl4ai:v2:{workspace_id}"
+            cache_key = f"{namespace}:enrichment:{url_hash}"
 
             cached = await self._cache_get(cache_key)
             if cached:
@@ -446,8 +455,8 @@ class EnrichmentEngine:
 
             # Conditional request headers
             headers = {}
-            etag = await self._redis.get(f"crawl4ai:etag:{url_hash}")
-            lm = await self._redis.get(f"crawl4ai:lm:{url_hash}")
+            etag = await self._redis.get(f"{namespace}:etag:{url_hash}")
+            lm = await self._redis.get(f"{namespace}:lm:{url_hash}")
             if etag:
                 headers["If-None-Match"] = etag
             if lm:
@@ -495,9 +504,10 @@ class EnrichmentEngine:
                 content_sha = hashlib.sha256(content_bytes).hexdigest()
 
                 # Check content hash cache
-                content_cache_key = f"crawl4ai:content:{content_sha}"
+                content_cache_key = f"{namespace}:content:{content_sha}"
                 by_content = await self._cache_get(content_cache_key)
                 if by_content:
+                    by_content = {**by_content, "url": url, "url_hash": url_hash}
                     await self._cache_set(cache_key, by_content)
                     note_crawl_outcome("content_cache_hit", outcome="saved")
                     return by_content
@@ -522,9 +532,9 @@ class EnrichmentEngine:
 
                 # Cache HTTP headers for direct fetches
                 if etag_value:
-                    await self._redis.setex(f"crawl4ai:etag:{url_hash}", CACHE_TTL, etag_value)
+                    await self._redis.setex(f"{namespace}:etag:{url_hash}", CACHE_TTL, etag_value)
                 if lm_value:
-                    await self._redis.setex(f"crawl4ai:lm:{url_hash}", CACHE_TTL, lm_value)
+                    await self._redis.setex(f"{namespace}:lm:{url_hash}", CACHE_TTL, lm_value)
 
                 result = {
                     "url": url,

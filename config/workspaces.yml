@@ -226,6 +226,17 @@ workspaces:
       cluster_analysis:
         semantic_cluster_window_days: 12
         semantic_cluster_max_posts: 650
+        # Сначала резервируем до 20 свежих eligible постов каждого источника,
+        # затем заполняем остаток окна самыми свежими без ограничения по источнику.
+        semantic_cluster_source_reserve: 20
+        # Баланс по артефактам, не числу semantic clusters; защита от цепочек сходства.
+        trend_cluster_source_diversity_mode: artifact_simpson_v1
+        trend_cluster_require_pairwise_cohesion: true
+        trend_cluster_subgroup_mode: artifact_complete_link_v1
+        trend_cluster_subgroup_auto_promote: true
+        trend_cluster_practice_verification: grounded_change_v1
+        trend_cluster_practice_max_per_run: 20
+        trend_cluster_practice_max_seconds: 240
         semantic_dedupe_similarity_threshold: 0.89
         semantic_dedupe_max_gap_hours: 168
         trend_cluster_similarity_threshold: 0.85

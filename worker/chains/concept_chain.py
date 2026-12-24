@@ -9,6 +9,7 @@ from pydantic.fields import FieldInfo
 from shared.config import get_settings
 from shared.metrics import note_llm_fallback
 from worker.gigachat_client import GigaChatClient
+from shared.wormsoft_http import CapacityWait
 from worker.llm_json import parse_llm_json_object
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,7 @@ class ConceptChain:
         )
         prompt = self._template.replace("{{content}}", budgeted.text)
 
+        response = None
         try:
             response = await self._call(prompt)
             result = parse_llm_json_object(response.content)
@@ -135,6 +137,8 @@ class ConceptChain:
                 "error": "",
             }
             return valid
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.info("Concept chain primary attempt failed, escalating: %s", exc)
             if not self._setting_bool("gigachat_escalation_enabled", True):
@@ -146,6 +150,7 @@ class ConceptChain:
                     "escalated": False,
                     "budget_truncated": budgeted.truncated,
                     "status": "failed",
+                    "invalid_response": response is not None,
                     "skip_reason": "",
                     "error": str(exc)[:200],
                 }
@@ -167,6 +172,7 @@ class ConceptChain:
             reason="chain_escalation",
         )
 
+        response = None
         try:
             response = await self._call(
                 prompt,
@@ -175,6 +181,8 @@ class ConceptChain:
             )
             result = parse_llm_json_object(response.content)
             valid = self._validate_concepts(result.get("concepts", []))
+            if not valid:
+                raise ValueError("empty_or_invalid_concepts")
             self.last_meta = {
                 "model": response.model,
                 "provider": response.provider,
@@ -188,6 +196,8 @@ class ConceptChain:
                 "error": "",
             }
             return valid
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.warning("Concept chain failed after escalation: %s", exc)
             self.last_meta = {
@@ -198,6 +208,7 @@ class ConceptChain:
                 "escalated": True,
                 "budget_truncated": budgeted.truncated,
                 "status": "failed",
+                "invalid_response": response is not None,
                 "skip_reason": "",
                 "error": str(exc)[:200],
             }

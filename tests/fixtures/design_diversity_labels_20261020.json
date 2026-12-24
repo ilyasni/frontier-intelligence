@@ -1,0 +1,97 @@
+{
+  "human_validated": false,
+  "cases": [
+    {
+      "case_id": "case-000",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-001",
+      "source_balance": "pass"
+    },
+    {
+      "case_id": "case-002",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-003",
+      "source_balance": "pass"
+    },
+    {
+      "case_id": "case-004",
+      "source_balance": "pass"
+    },
+    {
+      "case_id": "case-005",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-006",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-007",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-008",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-009",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-010",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-011",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-012",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-013",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-014",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-015",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-016",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-017",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-018",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-019",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-020",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-021",
+      "source_balance": "fail"
+    },
+    {
+      "case_id": "case-022",
+      "source_balance": "fail"
+    }
+  ]
+}

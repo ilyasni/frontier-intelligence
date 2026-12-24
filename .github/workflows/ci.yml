@@ -1,5 +1,4 @@
-# CI: линт реальных ошибок + unit-тесты. Раньше CI-гейта не было (тесты гонялись только вручную в образах).
-# Тесты сетенезависимы (моки в tests/conftest.py); зависимости — из requirements-dev.txt (объединение образов).
+# Тесты без рабочих данных и запросов к LLM. Redis и PostgreSQL живут только на runner.
 name: CI
 
 on:
@@ -25,8 +24,65 @@ jobs:
       - name: Ruff (bug subset)
         run: ruff check --select E9,F63,F7,F82,F811 .
 
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate service profiles without starting the stack
+        run: |
+          export ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          export GRAFANA_PASSWORD="$(openssl rand -hex 24)"
+          make check-profiles
+      - name: Check alert rules
+        run: |
+          docker run --rm --network none -v "$PWD/prometheus:/rules:ro" -w /rules \
+            --entrypoint promtool prom/prometheus:v3.10.0 check rules alerts.yml
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: crawl4ai
+            dockerfile: crawl4ai/Dockerfile
+          - service: paddleocr
+            dockerfile: services/paddleocr/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -f "${{ matrix.dockerfile }}" -t "frontier-test:${{ matrix.service }}" .
+      - name: Chromium smoke test
+        if: matrix.service == 'crawl4ai'
+        run: |
+          docker run --rm --network none -i frontier-test:crawl4ai python - <<'PY'
+          import crawl4ai.main
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch()
+              page = browser.new_page()
+              page.set_content("<title>ready</title>")
+              assert page.title() == "ready"
+              browser.close()
+          PY
+
   unit-tests:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['127.0.0.1:6379:6379']
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_DB: test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['127.0.0.1:5432:5432']
+    env:
+      WORMSOFT_LEDGER_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      WORMSOFT_LEDGER_TEST_DATABASE_URL: postgresql+asyncpg://test@127.0.0.1:5432/test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,4 +95,11 @@ jobs:
       - name: Unit tests (без integration/e2e)
         env:
           PYTHONPATH: ${{ github.workspace }}
-        run: pytest -m "not integration and not e2e" -q
+        run: python -m pytest -m "not integration and not e2e" -q
+      - name: Redis ledger integration
+        run: python -m pytest -q -m integration tests/test_wormsoft_credit_ledger.py
+      - name: Isolated Alertmanager delivery
+        run: |
+          docker pull prom/alertmanager:v0.33.1
+          docker pull binwiederhier/ntfy:v2.28.0
+          RUN_NTFY_INTEGRATION=1 python -m pytest -q tests/test_frontier_direct_delivery.py
