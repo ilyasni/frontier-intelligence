@@ -286,7 +286,7 @@ async def test_slow_fragment_defers_next_call_and_preserves_receipts(tmp_path):
         {'workspace_id': 'design', 'documents': [{'id': 1}, {'id': 2}]})}
     ok = SimpleNamespace(content='{"observations":[]}', finish_reason='stop')
     async def slow(**kwargs):
-        if kwargs == args:
+        if kwargs['user'] == args['user']:
             return response('length')
         c.split_deadline = 0
         return ok

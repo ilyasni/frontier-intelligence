@@ -167,6 +167,17 @@ async def run(args):
         return await locked_run(args)
 
 
+class _ReceiptOnlyClient(RecordedClient):
+    async def _send(self, path, key, kwargs):
+        raise RuntimeError('missing_receipt')
+
+
+def publication_client(client, directory, route, max_new_candidates):
+    # При нулевой квоте даже канонизация и перевод не создают новых запросов.
+    cls = _ReceiptOnlyClient if max_new_candidates == 0 else RecordedClient
+    return cls(client, directory, route)
+
+
 async def locked_run(args):
     state=args.state_dir
     approved=reviewed_bindings(state/'reviewed-publications.json')
@@ -192,7 +203,7 @@ async def locked_run(args):
         route=await _route_fingerprint(client)
         engine=engine_fingerprint()
         report.update(route_fingerprint=route,engine_fingerprint=engine)
-        recorded=RecordedClient(client,state/'requests',route)
+        recorded=publication_client(client,state/'requests',route,args.max_new_candidates)
         evaluated=state/'evaluations';evaluated.mkdir(exist_ok=True)
         checked=[];new_count=0;invalidated=set()
         capacity_available=True
