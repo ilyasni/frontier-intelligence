@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from shared.wormsoft_http import CapacityWait
+
 from worker.llm_router_client import LLMRouterClient
 from worker.services import claim_evidence, claim_stage, semantic_clustering as sc
 from worker.services import clustering_math
@@ -42,11 +44,23 @@ class RecordedClient:
         path = self.directory / f"{key}.json"
         if path.exists():
             saved = json.loads(path.read_text(encoding="utf-8"))
-            if saved["state"] != "complete":
+            if saved.get("key") != key:
+                raise ValueError("request_binding_mismatch")
+            if saved["state"] == "complete":
+                return SimpleNamespace(**saved["response"])
+            if saved["state"] != "capacity_deferred":
                 raise RuntimeError("unknown_previous_request_outcome")
-            return SimpleNamespace(**saved["response"])
+        return await self._send(path, key, kwargs)
+
+    async def _send(self, path, key, kwargs):
         save(path, {"state": "inflight", "key": key})
-        result = await self.client.chat(**kwargs)
+        try:
+            result = await self.client.chat(**kwargs)
+        except CapacityWait:
+            # Только этот тип гарантирует локальный отказ до отправки модели.
+            # При таймауте, отмене или сбое записи оставляем inflight.
+            save(path, {"state": "capacity_deferred", "key": key})
+            raise
         response = {name: getattr(result, name, None) for name in
                     ("content", "finish_reason", "provider", "model", "actual_model")}
         save(path, {"state": "complete", "key": key, "response": response})

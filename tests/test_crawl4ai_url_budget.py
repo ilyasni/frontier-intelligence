@@ -174,3 +174,135 @@ def test_url_hash_preserves_case_in_paths_and_query_values():
     engine = enrichment_engine.EnrichmentEngine.__new__(enrichment_engine.EnrichmentEngine)
     assert engine._url_hash("https://x.example/A") != engine._url_hash("https://x.example/a")
     assert engine._url_hash("https://x.example/?id=A") != engine._url_hash("https://x.example/?id=a")
+
+
+async def test_consumer_refills_slots_while_one_post_is_slow(monkeypatch):
+    svc = _service(None)
+    svc.setup = mock.AsyncMock()
+    monkeypatch.setattr(crawl4ai_service, "cleanup_dead_consumers", mock.AsyncMock())
+    waiting = asyncio.Event()
+    finished = asyncio.Event()
+    pending = [(str(i), {"post_id": str(i)}) for i in range(7)]
+    running, complete = set(), []
+
+    async def read(*args, count, **kw):
+        if not pending:
+            await waiting.wait()
+        batch = pending[:count]
+        del pending[:count]
+        return batch
+
+    async def work(mid, data):
+        running.add(mid)
+        assert len(running) <= 3
+        try:
+            if mid == "0":
+                await waiting.wait()
+            elif mid == "1":
+                raise RuntimeError("db unavailable")
+            else:
+                complete.append(mid)
+                if len(complete) == 5:
+                    finished.set()
+        finally:
+            running.remove(mid)
+
+    svc.redis.xreadgroup = read
+    svc.redis.xautoclaim = mock.AsyncMock(return_value=("0-0", []))
+    svc.process_event = work
+    loop = asyncio.create_task(svc.run_loop())
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+        assert set(complete) == {"2", "3", "4", "5", "6"}
+        assert "0" in running
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+    assert not running
+    assert not svc.redis.acked
+
+
+async def test_browser_rotation_waits_for_other_pages(monkeypatch):
+    monkeypatch.setattr(enrichment_engine, "_make_s3", lambda _: (None, None))
+    monkeypatch.setattr(enrichment_engine, "MAX_BROWSER_PAGES_PER_CONTEXT", 2)
+    engine = enrichment_engine.EnrichmentEngine(None, None)
+    context = object()
+    engine._ensure_browser_context = mock.AsyncMock(return_value=context)
+    closed = []
+
+    async def reset():
+        closed.append(True)
+        engine._browser_pages = 0
+
+    engine._close_browser = reset
+    async with engine._page_slot() as first:
+        async with engine._page_slot() as second:
+            assert first is second is context
+        async def third():
+            async with engine._page_slot():
+                assert closed == [True]
+        task = asyncio.create_task(third())
+        await asyncio.sleep(0)
+        assert not closed and not task.done()
+    await asyncio.wait_for(task, 1)
+
+
+async def test_cache_hit_does_not_consume_host_request_limit(monkeypatch):
+    monkeypatch.setattr(enrichment_engine, "_make_s3", lambda _: (None, None))
+    engine = enrichment_engine.EnrichmentEngine(None, None)
+    engine._cache_get = mock.AsyncMock(return_value={"url": "cached"})
+    engine._check_rate_limit = mock.AsyncMock(return_value=False)
+    assert await engine.enrich_url("https://example.org/a", "design", "a") == {"url": "cached"}
+    engine._check_rate_limit.assert_not_called()
+
+
+async def test_http_failure_does_not_wait_for_render_and_always_closes(monkeypatch):
+    monkeypatch.setattr(enrichment_engine, "_make_s3", lambda _: (None, None))
+    engine = enrichment_engine.EnrichmentEngine(None, None)
+    page = mock.AsyncMock()
+    page.goto.return_value.status = 403
+    context = mock.AsyncMock()
+    context.new_page.return_value = page
+    assert await engine._fetch_page(context, "https://example.org/a") == (403, b"")
+    page.wait_for_timeout.assert_not_awaited()
+    page.close.assert_awaited_once()
+
+
+async def test_duplicate_delivery_and_same_post_are_serialized(monkeypatch):
+    svc = _service(None)
+    svc.setup = mock.AsyncMock()
+    monkeypatch.setattr(crawl4ai_service, "cleanup_dead_consumers", mock.AsyncMock())
+    calls = []
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+    data = {"post_id": "shared", "workspace_id": "design"}
+    svc.redis.xautoclaim = mock.AsyncMock(return_value=("0-0", [("a", data)]))
+    first = True
+
+    async def read(*args, **kwargs):
+        nonlocal first
+        if first:
+            first = False
+            return [("a", data), ("b", data)]
+        await finished.wait()
+        await asyncio.Event().wait()
+
+    async def work(mid, payload):
+        calls.append(mid)
+        if mid == "a":
+            await gate.wait()
+        else:
+            finished.set()
+
+    svc.redis.xreadgroup = read
+    svc.process_event = work
+    loop = asyncio.create_task(svc.run_loop())
+    try:
+        await asyncio.sleep(.01)
+        assert calls == ["a"]
+        gate.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        assert calls == ["a", "b"]
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)

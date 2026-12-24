@@ -1,5 +1,6 @@
 """Crawl4AI enrichment engine — HTTP crawling with BS4, OG extraction, Redis cache, S3 storage."""
 import asyncio
+from contextlib import asynccontextmanager
 import re
 import gzip
 import hashlib
@@ -147,7 +148,24 @@ class EnrichmentEngine:
             await self._playwright.stop()
             self._playwright = None
 
+    def _page_condition(self):
+        if not hasattr(self, "_pages"):
+            self._pages = asyncio.Condition()
+            self._active_pages = 0
+            self._rotate = False
+        return self._pages
+
     async def reset_browser(self) -> None:
+        async with self._page_condition():
+            if self._active_pages:
+                # Последняя работающая вкладка закроется сама. Следующий
+                # запрос пересоздаст контекст до открытия новой страницы.
+                self._rotate = True
+                return
+            await self._close_browser()
+            self._rotate = False
+
+    async def _close_browser(self) -> None:
         """Выбросить браузер целиком; следующий краул поднимет новый.
 
         Зовётся, когда URL не уложился в бюджет. Ссылки обнуляются ДО закрытия:
@@ -267,17 +285,41 @@ class EnrichmentEngine:
             )
         return self._browser_context
 
+    @asynccontextmanager
+    async def _page_slot(self):
+        # Один запуск Chromium. Ротация допустима только между группами вкладок.
+        condition = self._page_condition()
+        async with condition:
+            while self._rotate or self._browser_pages >= MAX_BROWSER_PAGES_PER_CONTEXT:
+                if self._active_pages:
+                    await condition.wait()
+                    continue
+                await self._close_browser()
+                self._rotate = False
+                break
+            context = await self._ensure_browser_context()
+            self._browser_pages += 1
+            self._active_pages += 1
+        try:
+            yield context
+        finally:
+            async with condition:
+                self._active_pages -= 1
+                condition.notify_all()
+
     async def _browser_fetch(self, url: str) -> tuple[int, bytes]:
-        # Chromium retains renderer processes after page.close() in a long-lived
-        # context. Recreate it before their memory reaches the container limit.
-        if self._browser_pages >= MAX_BROWSER_PAGES_PER_CONTEXT:
-            await self.reset_browser()
-        context = await self._ensure_browser_context()
+        async with self._page_slot() as context:
+            return await self._fetch_page(context, url)
+
+    async def _fetch_page(self, context: BrowserContext, url: str) -> tuple[int, bytes]:
         page: Optional[Page] = None
         try:
             page = await context.new_page()
-            self._browser_pages += 1
             response = await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            # Статус окончательного HTTP-ответа уже известен. Ожидание
+            # рендера нужно только для страниц, которые можно сохранить.
+            if response is not None and response.status != 200:
+                return response.status, b""
             await page.wait_for_timeout(4_000)
             html = await page.content()
             title = await page.title()
@@ -419,7 +461,8 @@ class EnrichmentEngine:
         key = f"crawl/{workspace_id}/{url_hash}{suffix}.gz"
         try:
             compressed = gzip.compress(content_bytes)
-            self._s3.put_object(
+            await asyncio.to_thread(
+                self._s3.put_object,
                 Bucket=self._bucket, Key=key, Body=compressed,
                 ContentType=content_type, ContentEncoding="gzip",
             )
@@ -438,11 +481,6 @@ class EnrichmentEngine:
         даёт счётчик. Наблюдаемость появляется, поведение остаётся прежним.
         """
         async with self._semaphore:
-            if not await self._check_rate_limit(url):
-                log.info("Rate limited", url=url)
-                note_crawl_outcome("rate_limited")
-                return None
-
             url_hash = self._url_hash(url)
             # Результат содержит ссылки на S3-объекты конкретного workspace.
             namespace = f"crawl4ai:v2:{workspace_id}"
@@ -452,6 +490,10 @@ class EnrichmentEngine:
             if cached:
                 note_crawl_outcome("url_cache_hit", outcome="saved")
                 return cached
+            if not await self._check_rate_limit(url):
+                log.info("Rate limited", url=url)
+                note_crawl_outcome("rate_limited")
+                return None
 
             # Conditional request headers
             headers = {}

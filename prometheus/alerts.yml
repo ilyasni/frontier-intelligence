@@ -1161,6 +1161,18 @@ groups:
   # scripts/export-analysis-freshness.sh в node_exporter textfile collector.
   - name: frontier_analysis_freshness
     rules:
+      - alert: FrontierClaimDiscoveryBlocked
+        expr: frontier_claim_discovery_blocked_requests > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: admin
+          notify: ntfy
+        annotations:
+          summary: "Часть кандидатов ожидает сверки запросов Claim Discovery"
+          description: "Запросов с неопределённым исходом, пропущенным чеком или усечённым ответом — {{ $value }}. Обработка других кандидатов продолжается."
+          action: "Сверьте причины в blocked последнего отчёта. Не повторяйте запросы с неизвестным исходом."
+
       - alert: FrontierClaimDiscoveryFailed
         expr: frontier_claim_discovery_failed == 1
         for: 15m

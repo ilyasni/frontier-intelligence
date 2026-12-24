@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-from crawl4ai.enrichment_engine import EnrichmentEngine
+from crawl4ai.enrichment_engine import EnrichmentEngine, MAX_CONCURRENT
 from shared.config import get_settings
 from shared.crawl_routing import is_shell_host
 from shared.metrics import note_crawl_outcome
@@ -165,46 +165,70 @@ class Crawl4AIService:
 
         await self.redis.xack(STREAM_IN, GROUP, msg_id)
 
-    async def _reclaim_pending(self) -> list:
-        """Claim messages idle > CLAIM_IDLE_MS."""
+    async def _reclaim_pending(self, count: int) -> list:
+        """Возвращаем в работу только столько сообщений, сколько есть мест."""
         _, messages = await self.redis.xautoclaim(
-            STREAM_IN, GROUP, CONSUMER, CLAIM_IDLE_MS, start_id="0-0", count=5
+            STREAM_IN, GROUP, CONSUMER, CLAIM_IDLE_MS, start_id="0-0", count=count
         )
         return messages
+
+    async def _process_one(self, mid, data, lock):
+        async with lock:
+            try:
+                await self.process_event(mid, data)
+            except Exception as exc:
+                # Сбой записи оставляет только это сообщение в PEL до reclaim.
+                log.error("Crawl event failed", message_id=mid, error_type=type(exc).__name__)
 
     async def run_loop(self):
         await self.setup()
         log.info("Starting crawl loop", consumer=CONSUMER)
-        # Здесь уборки не было вовсе — и именно этот потребитель накопил
-        # 85 призрачных записей: 84 рестарта за 45 суток плюс текущий процесс.
-        # Стабильное имя консьюмера чинит корень, уборка разгребает то, что
-        # осталось от прежних имён.
-        cleanup_interval_sec = 3600
-        next_cleanup = 0.0
-        while True:
-            try:
-                now = asyncio.get_running_loop().time()
-                if now >= next_cleanup:
-                    await cleanup_dead_consumers(self.redis, STREAM_IN, GROUP, keep=CONSUMER)
-                    next_cleanup = now + cleanup_interval_sec
+        next_cleanup = next_reclaim = 0.0
+        # Задания одного поста сохраняем последовательно. Карта ограничена
+        # числом исполняемых событий, включая долгие сообщения из PEL.
+        active = {}
 
-                # Reclaim stale pending
-                reclaimed = await self._reclaim_pending()
-                if reclaimed:
-                    for mid, d in reclaimed:
-                        await self.process_event(mid, d)
+        def start(messages):
+            for mid, data in messages:
+                if mid in active:
+                    continue
+                post = (data.get("workspace_id"), data.get("post_id"))
+                lock = next((guard for _, key, guard in active.values() if key == post), None)
+                if lock is None:
+                    lock = asyncio.Lock()
+                task = asyncio.create_task(self._process_one(mid, data, lock))
+                active[mid] = (task, post, lock)
 
-                # New messages
-                messages = await self.redis.xreadgroup(
-                    STREAM_IN, GROUP, CONSUMER, count=5, block_ms=2000
-                )
-                if messages:
-                    for mid, d in messages:
-                        await self.process_event(mid, d)
-
-            except Exception as exc:
-                log.error("Crawl loop error", error=str(exc))
-                await asyncio.sleep(5)
+        try:
+            while True:
+                try:
+                    if len(active) >= MAX_CONCURRENT:
+                        await asyncio.wait([v[0] for v in active.values()],
+                                           return_when=asyncio.FIRST_COMPLETED)
+                    for mid, (task, _, _) in list(active.items()):
+                        if task.done():
+                            del active[mid]
+                            task.result()
+                    now = asyncio.get_running_loop().time()
+                    if now >= next_cleanup:
+                        await cleanup_dead_consumers(self.redis, STREAM_IN, GROUP, keep=CONSUMER)
+                        next_cleanup = now + 3600
+                    if now >= next_reclaim:
+                        start(await self._reclaim_pending(MAX_CONCURRENT - len(active)))
+                        next_reclaim = now + 10
+                    available = MAX_CONCURRENT - len(active)
+                    if available:
+                        start(await self.redis.xreadgroup(
+                            STREAM_IN, GROUP, CONSUMER, count=available, block_ms=2000
+                        ))
+                except Exception as exc:
+                    log.error("Crawl loop error", error_type=type(exc).__name__)
+                    await asyncio.sleep(5)
+        finally:
+            tasks = [v[0] for v in active.values()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self):
         if self.engine:
