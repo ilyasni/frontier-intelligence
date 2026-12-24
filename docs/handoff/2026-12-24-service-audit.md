@@ -19,13 +19,14 @@ pull_request: https://github.com/ilyasni/frontier-intelligence/pull/3
 
 - `a2dc92f` обновляет сервисы и тесты, маршрутизацию, индексацию и анализ сигналов. Исправлены запуск Chromium, результат healthcheck, кэш crawler, расписания, повторная постановка в Redis, диагностика очередей и алерты.
 - `ca22cda` ограничивает статистику и переводы выбранными workspace. Добавлены миграция старого кэша и проверка на реальной БД.
-- Полный перечень файлов даёт `git diff --name-status a6b06e9..ca22cda`. Точки входа для проверок находятся в `.github/workflows/ci.yml`, `Makefile`, `prometheus/` и `tests/`.
+- `b9d5384` ограничивает ожидание vision при локальном лимите. После короткого повтора одиночное сообщение остаётся в PEL до XAUTOCLAIM. Для начатого альбома Redis хранит прогресс до семи дней с привязкой к workspace и событию. Утрата прогресса блокирует повторную оплату по ссылке. Старому worker незнакомо поле `vision_resume`. Перед откатом проверить остаток таких сообщений, завершить обработку новой версией или изолировать их.
+- Полный перечень файлов даёт `git diff --name-status a6b06e9..b9d5384`. Точки входа для проверок находятся в `.github/workflows/ci.yml`, `Makefile`, `prometheus/` и `tests/`.
 
 ## Проверки
 
-На Linux в изолированной сети с тестовыми Redis 7, PostgreSQL 16 и Neo4j 5.15 с APOC команда `python -m pytest -q -rs` дала 1 932 успешных теста. Ещё один тест требует Docker. Отдельная команда `RUN_NTFY_INTEGRATION=1 python -m pytest -q tests/test_frontier_direct_delivery.py` прошла в GitHub Actions. Там же собран PaddleOCR. Для этих проверок локальному Docker не удалось получить образы из registry.
+На Linux в изолированной сети с тестовыми Redis 7, PostgreSQL 16 и Neo4j 5.15 с APOC команда `python -m pytest -q -rs` дала 1 934 успешных теста. Ещё один тест требует Docker. Отдельная команда `RUN_NTFY_INTEGRATION=1 python -m pytest -q tests/test_frontier_direct_delivery.py` прошла в GitHub Actions. Там же собран PaddleOCR. Для этих проверок локальному Docker не удалось получить образы из registry.
 
-Прошли `make check-profiles` для восьми наборов, `ruff check --select E9,F63,F7,F82,F811 .`, `promtool check rules alerts.yml` для 97 правил и `promtool test rules alerts.test.yml notification-events.test.yml` из каталога `prometheus`. Проверены запуск Chromium без сети и импорт MCP. На чистой и предыдущей схеме дважды применены четыре миграции из PR. Тест `tests/test_display_workspace.py` также проверяет перенос даты, сохранение переводов и отказ при неизвестном владельце.
+Прошли `make check-profiles` для восьми наборов, `ruff check --select E9,F63,F7,F82,F811 .`, `promtool check rules alerts.yml` для 97 правил и `promtool test rules alerts.test.yml notification-events.test.yml` из каталога `prometheus`. Проверены запуск Chromium без сети и импорт MCP. На Redis проверены продолжение прерванного альбома, потеря ответа после переноса и запрет чтения прогресса другого workspace. На чистой и предыдущей схеме дважды применены четыре миграции из PR. Тест `tests/test_display_workspace.py` также проверяет перенос даты, сохранение переводов и отказ при неизвестном владельце.
 
 ## Приёмка и откат
 
