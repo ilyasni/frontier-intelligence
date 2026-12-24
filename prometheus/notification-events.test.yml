@@ -1,6 +1,18 @@
 rule_files: [alerts.yml]
 evaluation_interval: 1m
 tests:
+  - name: "claim discovery exposes blocked receipts independently of job failures"
+    interval: 1m
+    input_series:
+      - series: 'frontier_claim_discovery_blocked_requests{job="node-exporter"}'
+        values: '0 2+0x9 0+0x5'
+    promql_expr_test:
+      - expr: 'count(ALERTS{alertname="FrontierClaimDiscoveryBlocked",alertstate="firing"})'
+        eval_time: 8m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'ALERTS{alertname="FrontierClaimDiscoveryBlocked",alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
   - interval: 1m
     input_series:
       - series: 'frontier_claim_discovery_failed{job="node-exporter"}'

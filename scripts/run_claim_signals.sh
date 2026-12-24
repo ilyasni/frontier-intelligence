@@ -6,8 +6,33 @@ export COMPOSE_PROFILES="$FRONTIER_PROFILES_FULL"
 frontier_assert_profiles
 claim_state=/var/lib/frontier-claim-signals
 install -d -m 700 "$claim_state"
+status=0
 docker compose run --rm --no-deps -T \
   -e PYTHONDONTWRITEBYTECODE=1 -e OPENBLAS_NUM_THREADS=1 \
   -v "$PWD:/app:ro" -v "$claim_state:/claim-state" \
   --entrypoint python admin scripts/refresh_claim_signals.py \
-  --state-dir /claim-state --workspaces design auto_hmi ai_trends "$@"
+  --state-dir /claim-state --workspaces design auto_hmi ai_trends "$@" || status=$?
+
+# Метрики без ID и содержимого доступны node-exporter. Ошибки процесса
+# по-прежнему видны через systemd, lifecycle не меняет снимок discovery.
+if [[ " $* " == *" --apply "* && " $* " != *" --lifecycle-only "* && ( $status == 0 || $status == 2 ) ]]; then
+  python3 - "$claim_state/latest.json" "$PWD/prometheus/textfile" <<'PY'
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+latest = json.loads(Path(sys.argv[1]).read_bytes())
+output = Path(sys.argv[2])
+output.mkdir(parents=True, exist_ok=True)
+with tempfile.NamedTemporaryFile(mode='w', dir=output, delete=False) as f:
+    f.write('# TYPE frontier_claim_discovery_blocked_requests gauge\n')
+    f.write(f"frontier_claim_discovery_blocked_requests {int(latest['blocked_requests'])}\n")
+    f.write('# TYPE frontier_claim_discovery_blocked_candidates gauge\n')
+    f.write(f"frontier_claim_discovery_blocked_candidates {int(latest['blocked_candidates'])}\n")
+temp = Path(f.name)
+temp.chmod(0o644)
+temp.replace(output / 'frontier_claim_discovery.prom')
+PY
+fi
+exit "$status"

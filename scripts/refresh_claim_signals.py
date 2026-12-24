@@ -16,6 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from scripts.shadow_claim_evidence import RecordedClient, digest, save
+from scripts.claim_discovery_requests import DiscoveryClient, evaluate_candidate
 from scripts.shadow_research_metadata import collect
 from scripts.shadow_research_candidates import build as build_pairs
 from shared.db import get_engine
@@ -183,7 +184,7 @@ async def locked_run(args):
     client=LLMRouterClient(redis=None,service_name='worker')
     report={'run_id':run_id,'asof':snap['asof'],'apply':args.apply,'results':[],
         'total_candidates':len(candidates),'research_retrieval':cross['research_retrieval'],
-        'deferred':[],'errors':[],'published_ids':[],'pending_review':[]}
+        'deferred':[],'blocked':[],'errors':[],'published_ids':[],'pending_review':[]}
     if metadata.get('errors'):
         report['errors'].append({'metadata_errors':metadata['errors']})
     try:
@@ -193,6 +194,7 @@ async def locked_run(args):
         recorded=RecordedClient(client,state/'requests',route)
         evaluated=state/'evaluations';evaluated.mkdir(exist_ok=True)
         checked=[];new_count=0;invalidated=set()
+        capacity_available=True
         for candidate in candidates:
             owned=str(candidate.get('signal_key') or '').startswith(PREFIX)
             try:
@@ -211,16 +213,19 @@ async def locked_run(args):
                     # Ручная смысловая приёмка не отменяется новой случайной формулировкой
                     # модели. Изменение источника/авторов/дат требует новой приёмки.
                     result={'status':'verified','claims':[accepted],'errors':[],'reused_accepted_proof':True}
-                elif path.exists():
-                    cached=json.loads(path.read_text(encoding='utf-8'))
-                    if cached['binding']!=binding:raise ValueError('evaluation_binding_mismatch')
-                    result=cached['result']
-                elif new_count<args.max_new_candidates:
-                    new_count+=1
-                    result=await claim_evidence.analyze_claims(docs,recorded,workspace_id=candidate['workspace_id'])
-                    save(path,{'binding':binding,'result':result})
                 else:
-                    report['deferred'].append(candidate['id']);continue
+                    guarded=DiscoveryClient(client,state/'requests',route)
+                    result,blocked,attempted=await evaluate_candidate(
+                        path,binding,guarded,capacity_available and new_count<args.max_new_candidates,
+                        claim_evidence.analyze_claims)
+                    new_count+=int(attempted)
+                    if blocked:
+                        report['deferred'].append(candidate['id'])
+                        if blocked['reason']!='batch_limit':
+                            report['blocked'].append({'candidate_id':candidate['id'],**blocked})
+                        if blocked['reason']=='capacity':
+                            capacity_available=False
+                        continue
                 row={'candidate_id':candidate['id'],'workspace_id':candidate['workspace_id'],'result':result}
                 report['results'].append(row)
                 if result.get('errors'):
@@ -268,7 +273,9 @@ async def locked_run(args):
                 report['errors'].append({'claim_id':claim['id'],'error':type(exc).__name__+': '+str(exc)})
         if await _route_fingerprint(client)!=route:raise RuntimeError('route_changed')
         save(run_dir/'publications.json',records)
-        report['coverage_complete']=len(report['results'])==len(candidates)
+        report['coverage_complete']=not report['deferred'] and len(report['results'])==len(candidates)
+        report['blocked_requests']=len({b['request_key'] for b in report['blocked']
+                                        if b['reason']!='capacity'})
         report['new_analyses']=new_count
         # Положительное решение локально для полностью проверенного claim.
         # Ошибка другого кандидата не отменяет его; отзыв по отсутствию требует
@@ -309,6 +316,7 @@ async def locked_run(args):
         save(run_dir/'report.json',report)
         save(state/'latest.json',{'run_id':run_id,'report':str(run_dir/'report.json'),
             'apply':args.apply,'completed':len(report['results']),'deferred':len(report['deferred']),
+            'blocked_requests':report['blocked_requests'],'blocked_candidates':len(report['blocked']),
             'errors':len(report['errors']),'published':len(report['published_ids']),
             'pending_review':len(report['pending_review'])})
         return report
@@ -331,6 +339,7 @@ if __name__=='__main__':
     result=asyncio.run(run(args))
     print(json.dumps({'run_id':result['run_id'],'completed':len(result['results']),
         'deferred':len(result['deferred']),'errors':len(result['errors']),
+        'blocked_requests':result.get('blocked_requests',0),'blocked_candidates':len(result.get('blocked',[])),
         'published':len(result['published_ids']),'pending_review':len(result.get('pending_review',[]))}))
     if result['errors']:sys.exit(1)
-    if args.apply and not result['publication_ready']:sys.exit(2)
+    if args.apply and (result.get('blocked') or not result['publication_ready']):sys.exit(2)
