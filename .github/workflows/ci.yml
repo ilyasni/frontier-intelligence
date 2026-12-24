@@ -53,10 +53,19 @@ jobs:
             dockerfile: worker/Dockerfile
           - service: mcp
             dockerfile: mcp/Dockerfile
+          - service: ingest
+            dockerfile: ingest/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -f "${{ matrix.dockerfile }}" -t "frontier-test:${{ matrix.service }}" .
+      - name: Check web selectors in the ingest runtime
+        if: matrix.service == 'ingest'
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/config/sources.yml:/check/config/sources.yml:ro" \
+            -v "$PWD/tests/test_web_selectors.py:/check/tests/test_web_selectors.py:ro" \
+            frontier-test:ingest python -B /check/tests/test_web_selectors.py
       - name: Initialize the HTTP transport without network access
         if: matrix.service == 'worker' || matrix.service == 'mcp'
         run: |
