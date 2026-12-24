@@ -20,15 +20,15 @@ _CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 _WORKSPACES = ["design", "ai_trends", "auto_hmi"]
 _PENDING = """
     WITH active AS (
-        SELECT 'trend' AS kind, id, title FROM trend_clusters
+        SELECT 'trend' AS kind, workspace_id, id, title FROM trend_clusters
         WHERE workspace_id = ANY(:workspaces) AND pipeline = 'stable' AND signal_stage = 'stable'
         UNION ALL
-        SELECT 'emerging' AS kind, id, title FROM emerging_signals
+        SELECT 'emerging' AS kind, workspace_id, id, title FROM emerging_signals
         WHERE workspace_id = ANY(:workspaces) AND signal_stage IN ('stable', 'emerging', 'weak')
     )
-    SELECT a.kind, a.id, a.title FROM active a
+    SELECT a.kind, a.workspace_id, a.id, a.title FROM active a
     LEFT JOIN display_title_translations c
-      ON c.kind = a.kind AND c.entity_id = a.id AND c.source_title = a.title
+      ON c.workspace_id = a.workspace_id AND c.kind = a.kind AND c.entity_id = a.id AND c.source_title = a.title
     WHERE c.entity_id IS NULL OR c.source_title <> a.title
        OR (c.title_ru IS NULL AND c.attempted_at < NOW() - INTERVAL '1 hour')
     ORDER BY a.kind, a.id
@@ -104,16 +104,17 @@ async def _save_translation(row: dict, title_ru: str | None) -> None:
         await session.execute(
             text("""
                 INSERT INTO display_title_translations
-                    (kind, entity_id, source_title, title_ru, attempted_at, translated_at)
-                VALUES (:kind, :id, :source_title, CAST(:title_ru AS TEXT), NOW(),
+                    (workspace_id, kind, entity_id, source_title, title_ru, attempted_at, translated_at)
+                VALUES (:workspace_id, :kind, :id, :source_title, CAST(:title_ru AS TEXT), NOW(),
                         CASE WHEN CAST(:title_ru AS TEXT) IS NULL THEN NULL ELSE NOW() END)
-                ON CONFLICT (kind, entity_id) DO UPDATE SET
+                ON CONFLICT (workspace_id, kind, entity_id) DO UPDATE SET
                     source_title = EXCLUDED.source_title,
                     title_ru = EXCLUDED.title_ru,
                     attempted_at = NOW(),
                     translated_at = EXCLUDED.translated_at
             """),
             {
+                "workspace_id": row["workspace_id"],
                 "kind": row["kind"],
                 "id": row["id"],
                 "source_title": str(row["title"] or ""),

@@ -96,8 +96,8 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m pytest -m "not integration and not e2e" -q
-      - name: Redis ledger integration
-        run: python -m pytest -q -m integration tests/test_wormsoft_credit_ledger.py
+      - name: Redis ledger and PostgreSQL workspace isolation
+        run: python -m pytest -q -m integration tests/test_wormsoft_credit_ledger.py tests/test_display_workspace.py
       - name: Isolated Alertmanager delivery
         run: |
           docker pull prom/alertmanager:v0.33.1

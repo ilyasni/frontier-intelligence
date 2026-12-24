@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     cross_workspace_bridges JSONB DEFAULT '[]',
     extra JSONB DEFAULT '{}',
     is_active BOOLEAN DEFAULT TRUE,
+    dashboard_enabled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -113,12 +114,6 @@ CREATE TABLE IF NOT EXISTS indexing_status (
 CREATE INDEX IF NOT EXISTS idx_indexing_embedding_status ON indexing_status(embedding_status);
 CREATE INDEX IF NOT EXISTS idx_indexing_retry ON indexing_status(retry_count) WHERE retry_count > 0;
 CREATE INDEX IF NOT EXISTS idx_indexing_last_processed ON indexing_status(last_processed_at) WHERE last_processed_at IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS dashboard_metric_epoch (
-    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id = TRUE),
-    enabled_at TIMESTAMPTZ
-);
-INSERT INTO dashboard_metric_epoch (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS trend_clusters (
     id TEXT PRIMARY KEY,
@@ -257,13 +252,14 @@ CREATE INDEX IF NOT EXISTS idx_emerging_signals_workspace ON emerging_signals(wo
 CREATE INDEX IF NOT EXISTS idx_emerging_signals_stage ON emerging_signals(workspace_id, signal_stage, signal_score DESC);
 
 CREATE TABLE IF NOT EXISTS display_title_translations (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     kind TEXT NOT NULL CHECK (kind IN ('trend', 'emerging')),
     entity_id TEXT NOT NULL,
     source_title TEXT NOT NULL,
     title_ru TEXT,
     attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     translated_at TIMESTAMPTZ,
-    PRIMARY KEY (kind, entity_id)
+    PRIMARY KEY (workspace_id, kind, entity_id)
 );
 
 CREATE TABLE IF NOT EXISTS signal_time_series (

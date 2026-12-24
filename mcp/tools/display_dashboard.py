@@ -182,13 +182,19 @@ async def get_display_dashboard(req: DisplayDashboardRequest) -> dict:
             try:
                 result = await session.execute(
                     text("""
-                    SELECT (SELECT enabled_at FROM dashboard_metric_epoch
-                            WHERE id = TRUE) AS enabled_at,
-                           (SELECT COUNT(*) FROM indexing_status
-                             WHERE last_processed_at >= :cutoff
-                               AND last_processed_at <= :now) AS processed
+                    SELECT (SELECT CASE WHEN COUNT(dashboard_enabled_at) = :expected
+                                        THEN MAX(dashboard_enabled_at) END
+                              FROM workspaces WHERE id = ANY(:workspaces)) AS enabled_at,
+                           (SELECT COUNT(*) FROM indexing_status i
+                              JOIN posts p ON p.id = i.post_id
+                             WHERE p.workspace_id = ANY(:workspaces)
+                               AND i.last_processed_at >= :cutoff
+                               AND i.last_processed_at <= :now) AS processed
                 """),
-                    {"cutoff": now - timedelta(hours=24), "now": now},
+                    {
+                        "cutoff": now - timedelta(hours=24), "now": now,
+                        "workspaces": req.workspaces, "expected": len(req.workspaces),
+                    },
                 )
                 row = result.mappings().one()
                 processed_24h = processed_count(int(row["processed"]), now, row["enabled_at"])

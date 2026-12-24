@@ -72,7 +72,8 @@ _SNAPSHOT = f"""
         SELECT candidates.*, cache.title_ru AS cached_title_ru
         FROM candidates
         LEFT JOIN display_title_translations cache
-          ON cache.kind = candidates.kind AND cache.entity_id = candidates.id
+          ON cache.workspace_id = candidates.workspace
+         AND cache.kind = candidates.kind AND cache.entity_id = candidates.id
          AND cache.source_title = candidates.title
     )
 """
@@ -188,7 +189,7 @@ async def get_display_feed(req: DisplayFeedRequest) -> dict:
                              AS post_content
                     FROM jsonb_array_elements_text(COALESCE(page.doc_ids, '[]'::jsonb)) doc(id)
                     JOIN posts p ON p.id = doc.id AND p.workspace_id = page.workspace
-                    LEFT JOIN sources s ON s.id = p.source_id
+                    LEFT JOIN sources s ON s.id = p.source_id AND s.workspace_id = page.workspace
                 ) evidence ON TRUE
                 ORDER BY CASE page.stage WHEN 'urgent' THEN 0 WHEN 'stable' THEN 1
                                          WHEN 'emerging' THEN 2 ELSE 3 END,
