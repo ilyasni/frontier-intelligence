@@ -20,6 +20,7 @@ from scripts.claim_discovery_requests import DiscoveryClient, evaluate_candidate
 from scripts.shadow_research_metadata import collect
 from scripts.shadow_research_candidates import build as build_pairs
 from shared.db import get_engine
+from shared.redis_client import get_client
 from worker.llm_router_client import LLMRouterClient
 from worker.integrations.qdrant_client import QdrantFrontierClient
 from worker.services import claim_evidence, claim_stage, semantic_clustering as sc
@@ -181,7 +182,7 @@ async def locked_run(args):
     cross=build_pairs(run_dir/'metrics.json',run_dir/'snapshot.json',state/'research-metadata.json',
                       run_dir/'cross.json',max_pairs=args.max_pairs)
     candidates=snap['candidates']+cross['candidates']
-    client=LLMRouterClient(redis=None,service_name='worker')
+    client=LLMRouterClient(redis=get_client(),service_name='worker')
     report={'run_id':run_id,'asof':snap['asof'],'apply':args.apply,'results':[],
         'total_candidates':len(candidates),'research_retrieval':cross['research_retrieval'],
         'deferred':[],'blocked':[],'errors':[],'published_ids':[],'pending_review':[]}
@@ -315,6 +316,7 @@ async def locked_run(args):
                 await session.commit()
         save(run_dir/'report.json',report)
         save(state/'latest.json',{'run_id':run_id,'report':str(run_dir/'report.json'),
+            'metrics_run_id':getattr(args, 'metrics_run_id', None),
             'apply':args.apply,'completed':len(report['results']),'deferred':len(report['deferred']),
             'blocked_requests':report['blocked_requests'],'blocked_candidates':len(report['blocked']),
             'errors':len(report['errors']),'published':len(report['published_ids']),
@@ -337,6 +339,7 @@ async def run_cli(args):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir',type=Path,required=True)
+    parser.add_argument('--metrics-run-id', help=argparse.SUPPRESS)
     parser.add_argument('--workspaces',nargs='+',choices=['design','auto_hmi','ai_trends'],
                         default=['design','auto_hmi','ai_trends'])
     parser.add_argument('--max-new-candidates',type=int,default=20)

@@ -40,6 +40,17 @@ async def group_observations(observations,client,chat,*,workspace_id,prompt):
                 raise ValueError('invalid_grouping_schema')
             # Тип уже задан изолированным набором evidence; модель не классифицирует его повторно.
             mapped={**claim,'kind':kind,'observation_ids':[reference(i) for i in claim['observation_ids']]}
+            # Одно исследование не доказывает независимого совпадения. Оставляем
+            # наблюдение в аудите, не придумывая область применимости тезиса.
+            if (kind == 'research' and len(rows) == len(grouped['claims']) == 1
+                    and not grouped.get('discarded_observations')
+                    and mapped['observation_ids'] == [rows[0]['id']]
+                    and isinstance(claim.get('before'), str)
+                    and isinstance(claim.get('after'), str) and claim['after'].strip()
+                    and isinstance(claim.get('scope'), str) and not claim['scope'].strip()):
+                result['discarded_observations'].append({
+                    'id': rows[0]['id'], 'reason': 'single_study_missing_scope'})
+                continue
             if kind=='research':mapped['research_relation']=RELATIONS[axis]
             result['claims'].append(mapped)
         for row in grouped.get('discarded_observations',[]):

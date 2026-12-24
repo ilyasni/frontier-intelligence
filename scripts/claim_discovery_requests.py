@@ -4,10 +4,42 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from scripts.claim_length_recovery import read_recovery
 from scripts.shadow_claim_evidence import RecordedClient, digest, save
 from shared.wormsoft_http import CapacityWait
-from worker.services.claim_evidence import EXTRACT, MAX_BATCH_DOCUMENTS
+from worker.services.claim_evidence import EXTRACT, MAX_BATCH_DOCUMENTS, RESEARCH_EXTRACT
+from worker.services.claim_grouping import RESEARCH_GROUP
 from worker.services.design_practice import _strict_json_object
+
+
+EXTRACTION_LIMIT = 8192
+SCOPED_GROUP = RESEARCH_GROUP + (
+    "\nGive every claim a concrete non-empty scope grounded in the supplied observations. "
+    "If the scope is unsupported, use discarded_observations with a specific reason."
+)
+
+
+def recovery_parts(kwargs):
+    """Детерминированные части для сверки. Эта функция не разрешает отправку."""
+    if kwargs['system'] not in (EXTRACT, RESEARCH_EXTRACT) or kwargs['max_tokens'] != 4000:
+        return []
+    payload = json.loads(kwargs['user'])
+    docs = payload['documents']
+    if not 1 <= len(docs) <= 2:
+        return []
+    return [{**kwargs, 'max_tokens': EXTRACTION_LIMIT,
+             'user': json.dumps({**payload, 'documents': [doc]}, ensure_ascii=False, sort_keys=True)}
+            for doc in docs]
+
+
+def extraction_items(content, docs):
+    items = _strict_json_object(content)['observations']
+    ids = {doc['id'] for doc in docs}
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict) or item.get('doc_id') not in ids for item in items
+    ):
+        raise ValueError('invalid_extraction_schema')
+    return items
 
 
 class DiscoveryClient(RecordedClient):
@@ -22,6 +54,33 @@ class DiscoveryClient(RecordedClient):
         self.expanded = False
         self.authorized_keys = set()
         self.split_budget = None
+
+    def _fresh_request(self, kwargs):
+        # Сначала учитываем старый ключ, в том числе inflight и retry_once.
+        # Изменение бюджета или инструкции не должно обходить журнал.
+        if kwargs['system'] not in (RESEARCH_GROUP, EXTRACT, RESEARCH_EXTRACT):
+            return kwargs
+        name = digest({'route': self.route, 'request': kwargs}) + '.json'
+        if (self.directory / name).exists() or (self.directory / 'retry_once' / name).exists():
+            return kwargs
+        if kwargs['system'] == RESEARCH_GROUP:
+            return {**kwargs, 'system': SCOPED_GROUP}
+        if kwargs['max_tokens'] == 4000 and len(json.loads(kwargs['user'])['documents']) == 1:
+            return {**kwargs, 'max_tokens': EXTRACTION_LIMIT}
+        return kwargs
+
+    def _read_recovered_extraction(self, key, kwargs):
+        parts = recovery_parts(kwargs)
+        if not parts:
+            return None
+        keys = [digest({'route': self.route, 'request': p}) for p in parts]
+        rows = read_recovery(self.directory, key, keys)
+        if rows is None:
+            return None
+        observations = []
+        for part, row in zip(parts, rows, strict=True):
+            observations.extend(extraction_items(row['content'], json.loads(part['user'])['documents']))
+        return SimpleNamespace(finish_reason='stop', content=json.dumps({'observations': observations}))
 
     def _block(self, reason, key):
         self.blocked = {'reason': reason, 'request_key': key}
@@ -73,6 +132,12 @@ class DiscoveryClient(RecordedClient):
             raise
         if getattr(result, 'finish_reason', None) == 'length':
             self.truncated_key = key
+            if key in self.authorized_keys:
+                # Только чтение целиком подтверждённого отдельного восстановления.
+                recovered = self._read_recovered_extraction(key, kwargs)
+                if recovered is not None:
+                    return recovered
+                self._truncated()
         return result
 
     def _truncated(self):
@@ -85,8 +150,6 @@ class DiscoveryClient(RecordedClient):
         if not (self.directory / f'{key}.json').exists():
             return larger, None
         result = await super().chat(**larger)
-        if result.finish_reason == 'length' and key in self.authorized_keys:
-            self._truncated()
         return larger, result
 
     async def _split_extraction(self, kwargs, payload):
@@ -96,10 +159,10 @@ class DiscoveryClient(RecordedClient):
         for half in (docs[:mid], docs[mid:]):
             subset = {**payload, 'documents': half}
             user = json.dumps(subset, ensure_ascii=False, sort_keys=True)
-            args = {**kwargs, 'user': user}
+            args = self._fresh_request({**kwargs, 'user': user})
             part = await super().chat(**args)
             if part.finish_reason == 'length':
-                if self.truncated_key in self.authorized_keys:
+                if args['max_tokens'] >= EXTRACTION_LIMIT:
                     self._truncated()
                 _, expanded = await self._known_expansion(args)
                 if expanded is None or expanded.finish_reason == 'length':
@@ -110,28 +173,21 @@ class DiscoveryClient(RecordedClient):
                 part = expanded
             if part.finish_reason != 'stop':
                 raise ValueError('incomplete_model_response')
-            items = _strict_json_object(part.content)['observations']
-            ids = {doc['id'] for doc in half}
-            if not isinstance(items, list) or any(
-                not isinstance(item, dict) or item.get('doc_id') not in ids for item in items
-            ):
-                raise ValueError('invalid_extraction_schema')
-            observations.extend(items)
+            observations.extend(extraction_items(part.content, half))
         return observations
 
     async def chat(self, **kwargs):
         if self.blocked:
             raise RuntimeError('candidate_deferred')
         started = asyncio.get_running_loop().time()
+        kwargs = self._fresh_request(kwargs)
         result = await super().chat(**kwargs)
         if getattr(result, 'finish_reason', None) != 'length':
             return result
-        if self.truncated_key in self.authorized_keys:
-            self._truncated()
         # Для обрыва по длине используем завершённый ответ увеличенной
         # версии, если он уже есть. Новая попытка только на одном этапе.
         limit = kwargs['max_tokens']
-        if limit >= 8192:
+        if limit >= EXTRACTION_LIMIT:
             self._truncated()
         self.cache_only = False
         larger, previous = await self._known_expansion(kwargs)
@@ -174,9 +230,8 @@ async def evaluate_candidate(path, binding, client, available, analyze):
         # Старые ошибки разбираем по журналу. Потеря журнала не даёт права
         # восстанавливать уже оплаченные ответы повторной генерацией.
         client.cache_only = True
-    elif not available:
-        return None, {'reason': 'batch_limit'}, False
-
+    # Даже после исчерпания квоты можно завершить анализ по имеющимся
+    # чекам. Лимит перед реальной отправкой проверяет DiscoveryClient._send.
     client.available = available
     result = await analyze(binding['documents'], client, workspace_id=binding['workspace_id'])
     if client.blocked:

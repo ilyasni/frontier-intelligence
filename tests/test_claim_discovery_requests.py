@@ -304,20 +304,17 @@ async def test_slow_fragment_defers_next_call_and_preserves_receipts(tmp_path):
 
 
 def test_textfile_separates_waiting_from_incomplete_retries(tmp_path):
-    from pathlib import Path
-    import subprocess
-    import sys
+    from scripts.export_claim_metrics import export
 
-    script = Path(__file__).resolve().parents[1] / 'scripts' / 'run_claim_signals.sh'
-    export = script.read_text(encoding='utf-8').split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     latest = tmp_path / 'latest.json'
-    save(latest, dict(deferred=15, blocked_candidates=8, blocked_requests=2))
+    save(latest, dict(deferred=15, blocked_candidates=8, blocked_requests=2,
+                      errors=1, apply=True, metrics_run_id='fresh'))
     once = tmp_path / 'requests' / 'retry_once'
     once.mkdir(parents=True)
     for i, state in enumerate(['authorized_once', 'capacity_deferred', 'complete', 'inflight', 'complete']):
         save(once / f'private{i}.json', dict(key=f'private{i}', state=state,
              response={'finish_reason': 'length' if i == 4 else 'stop'}))
-    subprocess.run([sys.executable, '-', str(latest), str(tmp_path)], input=export, text=True, check=True)
+    assert export(latest, tmp_path, 'fresh')
     data = (tmp_path / 'frontier_claim_discovery.prom').read_text()
     assert 'frontier_claim_discovery_deferred_candidates 15\n' in data
     assert 'frontier_claim_discovery_retry_once{state="waiting"} 2\n' in data
