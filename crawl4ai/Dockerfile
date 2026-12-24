@@ -5,9 +5,13 @@ WORKDIR /app
 
 COPY requirements-crawl4ai.txt .
 RUN pip install --no-cache-dir -r requirements-crawl4ai.txt
-RUN python -m playwright install --with-deps chromium
+# В slim нет libatomic. Она нужна встроенному Node ещё до install --with-deps.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && python -m playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY . .
+COPY shared/ /app/shared/
+COPY crawl4ai/ /app/crawl4ai/
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 

@@ -108,6 +108,7 @@ def test_stuck_page_close_does_not_hang_cancellation(monkeypatch):
     async def _ctx():
         return _Context()
 
+    engine._browser_pages = 0
     engine._ensure_browser_context = _ctx
 
     async def run():
@@ -137,3 +138,39 @@ def test_reset_browser_drops_references_even_if_close_hangs(monkeypatch):
     assert engine._browser_context is None
     assert engine._browser is None
     assert engine._playwright is None
+
+
+@pytest.mark.parametrize("same_url", [True, False])
+async def test_cached_crawl_never_returns_another_workspaces_object(monkeypatch, same_url):
+    cache = {}
+
+    class Redis:
+        async def get(self, key):
+            return cache.get(key)
+
+        async def setex(self, key, ttl, value):
+            cache[key] = value
+
+    async def upload(workspace, url_hash, content, extension, content_type):
+        return f"{workspace}/{url_hash}{extension}"
+
+    monkeypatch.setattr(enrichment_engine, "_make_s3", lambda _: (None, None))
+    engine = enrichment_engine.EnrichmentEngine(Redis(), None)
+    engine._should_use_browser = mock.AsyncMock(return_value=True)
+    engine._browser_fetch = mock.AsyncMock(return_value=(200, b"<html><title>Report</title><body>Article</body></html>"))
+    engine._upload_to_s3 = upload
+    url = "https://example.org/Case"
+    other = url if same_url else "https://example.org/mirror"
+    first = await engine.enrich_url(url, "design", "post1")
+    second = await engine.enrich_url(other, "auto_hmi", "post2")
+    assert first["html_s3_key"].startswith("design/")
+    assert second["html_s3_key"].startswith("auto_hmi/")
+    assert second["url"] == other
+    assert second == await engine.enrich_url(other, "auto_hmi", "post2")
+    assert engine._browser_fetch.await_count == 2
+
+
+def test_url_hash_preserves_case_in_paths_and_query_values():
+    engine = enrichment_engine.EnrichmentEngine.__new__(enrichment_engine.EnrichmentEngine)
+    assert engine._url_hash("https://x.example/A") != engine._url_hash("https://x.example/a")
+    assert engine._url_hash("https://x.example/?id=A") != engine._url_hash("https://x.example/?id=a")

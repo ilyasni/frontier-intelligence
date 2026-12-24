@@ -16,6 +16,8 @@ from shared.config import get_settings
 from shared.redis_client import RedisClient
 from shared.reindex import GROUP_POSTS_REINDEX, STREAM_POSTS_REINDEX
 from shared.sqlalchemy_pool import ASYNC_ENGINE_POOL_KWARGS
+from worker.enrichment_stage import InvalidStage, UnresolvedStage, defer_capacity, embed_document, run_stage, stage_delivery, release_stages
+from shared.wormsoft_http import CapacityWait
 from worker.chains.concept_chain import ConceptChain
 from worker.llm_router_client import LLMRouterClient
 from worker.integrations.neo4j_client import Neo4jFrontierClient
@@ -180,7 +182,7 @@ class ReindexTask:
         self.neo4j = Neo4jFrontierClient()
         logger.info("ReindexTask ready, consumer=%s", CONSUMER)
 
-    async def _fetch_bundle(self, post_id: str) -> dict[str, Any] | None:
+    async def _fetch_bundle(self, post_id: str, workspace_id: str) -> dict[str, Any] | None:
         async with self.Session() as session:
             result = await session.execute(
                 text(
@@ -194,10 +196,10 @@ class ReindexTask:
                     FROM posts p
                     LEFT JOIN indexing_status i ON i.post_id = p.id
                     LEFT JOIN sources s ON s.id = p.source_id
-                    WHERE p.id = :post_id
+                    WHERE p.id = :post_id AND p.workspace_id = :workspace_id
                     """
                 ),
-                {"post_id": post_id},
+                {"post_id": post_id, "workspace_id": workspace_id},
             )
             row = result.mappings().first()
             if not row:
@@ -206,11 +208,13 @@ class ReindexTask:
                 text(
                     """
                     SELECT kind, data
-                    FROM post_enrichments
-                    WHERE post_id = :post_id
+                    FROM post_enrichments e
+                    WHERE e.post_id = :post_id AND EXISTS (
+                        SELECT 1 FROM posts p WHERE p.id = e.post_id AND p.workspace_id = :workspace_id
+                    )
                     """
                 ),
-                {"post_id": post_id},
+                {"post_id": post_id, "workspace_id": workspace_id},
             )
             enrichments = {
                 item["kind"]: _as_dict(item["data"])
@@ -329,7 +333,7 @@ class ReindexTask:
             )
             await session.commit()
 
-    async def _mark_error(self, post_id: str, error: str) -> None:
+    async def _mark_error(self, post_id: str, workspace_id: str, error: str) -> None:
         async with self.Session() as session:
             await session.execute(
                 text(
@@ -337,20 +341,21 @@ class ReindexTask:
                     INSERT INTO indexing_status (
                         post_id, embedding_status, retry_count, error_message, updated_at
                     )
-                    VALUES (:post_id, 'error', 1, :error, NOW())
+                    SELECT p.id, 'error', 1, :error, NOW() FROM posts p
+                    WHERE p.id = :post_id AND p.workspace_id = :workspace_id
                     ON CONFLICT (post_id) DO UPDATE SET
                         retry_count = indexing_status.retry_count + 1,
                         error_message = :error,
                         updated_at = NOW()
                     """
                 ),
-                {"post_id": post_id, "error": error[:500]},
+                {"post_id": post_id, "workspace_id": workspace_id, "error": error[:500]},
             )
             await session.commit()
 
-    async def reindex_post(self, post_id: str, *, reason: str) -> dict[str, Any]:
-        bundle = await self._fetch_bundle(post_id)
-        if not bundle:
+    async def reindex_post(self, post_id: str, *, workspace_id: str, reason: str) -> dict[str, Any]:
+        bundle = await self._fetch_bundle(post_id, workspace_id)
+        if not bundle or not workspace_id or str(bundle["post"]["workspace_id"]) != workspace_id:
             return {"status": "skipped", "reason": "post_not_found"}
         post = bundle["post"]
         if post.get("embedding_status") != "done":
@@ -367,7 +372,9 @@ class ReindexTask:
         extracted_concepts: list[dict[str, Any]] = []
         should_extract_crawl = "crawl" in reason or reason in {"manual", "backfill"}
         if should_extract_crawl and crawl_text and self.concept:
-            extracted_concepts = await self.concept.run(crawl_text)
+            extracted_concepts, _ = await run_stage(
+                self.redis.redis, workspace_id, post_id, "reindex", "concepts", self.concept, content=crawl_text,
+            )
 
         index_text, payload, graph_concepts, _ = self._build_index_document(
             bundle,
@@ -376,7 +383,7 @@ class ReindexTask:
         assert self.gigachat is not None
         assert self.qdrant is not None
         assert self.neo4j is not None
-        vector = await self.gigachat.embed(index_text, purpose="document")
+        vector = await embed_document(self.gigachat, index_text, self.settings)
         await self.qdrant.upsert_document(post_id, vector, payload, index_text)
         graph_done = bool(graph_concepts)
         if graph_done:
@@ -392,17 +399,19 @@ class ReindexTask:
     async def _handle_failed_event(self, msg_id: str, data: dict[str, Any], exc: Exception) -> None:
         delivery_count = int(data.get("delivery_count", 0) or 0) + 1
         post_id = str(data.get("post_id") or "")
-        if delivery_count >= max(1, int(self.settings.indexing_max_retries or 1)):
-            if post_id:
-                await self._mark_error(post_id, str(exc))
+        workspace_id = str(data.get("workspace_id") or "").strip()
+        if isinstance(exc, InvalidStage) or delivery_count >= max(1, int(self.settings.indexing_max_retries or 1)):
+            if post_id and workspace_id:
+                await self._mark_error(post_id, workspace_id, str(exc))
             await self.redis.xack(STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id)
+            await release_stages()
             logger.error("Reindex event failed permanently post=%s err=%s", post_id[:8], exc)
             return
-        await self.redis.xack(STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id)
         await self.redis.xadd(
             STREAM_POSTS_REINDEX,
             {**data, "delivery_count": str(delivery_count)},
         )
+        await self.redis.xack(STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id)
         logger.warning(
             "Reindex event requeued post=%s delivery_count=%d err=%s",
             post_id[:8],
@@ -410,15 +419,19 @@ class ReindexTask:
             exc,
         )
 
+    @stage_delivery
     async def process_event(self, msg_id: str, data: dict[str, Any]) -> None:
         post_id = str(data.get("post_id") or "")
-        if not post_id:
+        workspace_id = str(data.get("workspace_id") or "").strip()
+        if not post_id or not workspace_id:
+            logger.warning("reindex_missing_identity message=%s", msg_id)
             await self.redis.xack(STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id)
             return
         reason = str(data.get("reason") or "unknown")
         try:
-            result = await self.reindex_post(post_id, reason=reason)
+            result = await self.reindex_post(post_id, workspace_id=workspace_id, reason=reason)
             await self.redis.xack(STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id)
+            await release_stages()
             logger.info(
                 "Reindex %s post=%s reason=%s result=%s",
                 result.get("status"),
@@ -426,6 +439,10 @@ class ReindexTask:
                 reason,
                 result,
             )
+        except CapacityWait:
+            await defer_capacity(self.redis, STREAM_POSTS_REINDEX, GROUP_POSTS_REINDEX, msg_id, data)
+        except UnresolvedStage as exc:
+            logger.warning("reindex_stage_unresolved post=%s reason=%s", post_id, exc)
         except Exception as exc:
             await self._handle_failed_event(msg_id, data, exc)
 

@@ -247,6 +247,14 @@ async def _fetch_candidates(
     result = await session.execute(
         text(
             """
+            WITH sent_by_workspace AS (
+                SELECT workspace_id, COUNT(*) AS sent_count_7d
+                FROM trend_alerts
+                WHERE alert_kind = :alert_kind
+                  AND status = 'sent'
+                  AND COALESCE(sent_at, created_at) >= NOW() - INTERVAL '7 days'
+                GROUP BY workspace_id
+            ), ranked AS (
             SELECT
                 tc.id,
                 tc.workspace_id,
@@ -262,9 +270,21 @@ async def _fetch_candidates(
                 tc.keywords,
                 tc.has_recent_change_point,
                 tc.change_point_strength,
-                tc.detected_at
+                tc.detected_at,
+                COALESCE(sbw.sent_count_7d, 0) AS sent_count_7d,
+                ROW_NUMBER() OVER (
+                    PARTITION BY tc.workspace_id
+                    ORDER BY
+                        tc.signal_score DESC,
+                        tc.has_recent_change_point DESC,
+                        tc.source_count DESC,
+                        tc.doc_count DESC,
+                        tc.detected_at DESC,
+                        tc.id
+                ) AS workspace_rank
             FROM trend_clusters tc
             JOIN workspaces w ON w.id = tc.workspace_id
+            LEFT JOIN sent_by_workspace sbw ON sbw.workspace_id = tc.workspace_id
             WHERE w.is_active IS TRUE
               AND tc.signal_stage = 'stable'
               AND tc.detected_at >= NOW() - (:window_hours * INTERVAL '1 hour')
@@ -286,12 +306,19 @@ async def _fetch_candidates(
                       AND ta.alert_kind = :alert_kind
                       AND ta.status = 'sent'
               )
+                  AND (
+                    :max_per_workspace_7d = 0
+                    OR COALESCE(sbw.sent_count_7d, 0) < :max_per_workspace_7d
+                  )
+            )
+            SELECT * FROM ranked
+            WHERE :max_per_workspace_7d = 0 OR workspace_rank = 1
             ORDER BY
-                tc.signal_score DESC,
-                tc.has_recent_change_point DESC,
-                tc.source_count DESC,
-                tc.doc_count DESC,
-                tc.detected_at DESC
+                signal_score DESC,
+                has_recent_change_point DESC,
+                source_count DESC,
+                doc_count DESC,
+                detected_at DESC
             LIMIT :limit
             """
         ),
@@ -305,6 +332,7 @@ async def _fetch_candidates(
             ),
             "min_change_point_strength": settings.trend_alert_min_change_point_strength,
             "alert_kind": ALERT_KIND_URGENT_STABLE,
+            "max_per_workspace_7d": settings.trend_alert_max_per_workspace_7d,
             "limit": limit,
         },
     )
@@ -455,6 +483,7 @@ async def run_urgent_trend_alerts(*, dry_run: bool = False) -> dict[str, Any]:
                 "weekly_limit_reached": True,
                 "sent_count_7d": sent_count_7d,
                 "max_per_7d": settings.trend_alert_max_per_7d,
+                "max_per_workspace_7d": settings.trend_alert_max_per_workspace_7d,
             }
 
         candidates = await _fetch_candidates(
@@ -473,6 +502,7 @@ async def run_urgent_trend_alerts(*, dry_run: bool = False) -> dict[str, Any]:
                 "candidates": len(candidates),
                 "sent_count_7d": sent_count_7d,
                 "max_per_7d": settings.trend_alert_max_per_7d,
+                "max_per_workspace_7d": settings.trend_alert_max_per_workspace_7d,
                 "alerts": [
                     {
                         "trend_cluster_id": row["id"],
@@ -531,4 +561,5 @@ async def run_urgent_trend_alerts(*, dry_run: bool = False) -> dict[str, Any]:
             "errors": errors,
             "sent_count_7d": sent_count_7d,
             "max_per_7d": settings.trend_alert_max_per_7d,
+            "max_per_workspace_7d": settings.trend_alert_max_per_workspace_7d,
         }

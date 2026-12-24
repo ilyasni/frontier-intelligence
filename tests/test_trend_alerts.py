@@ -1,16 +1,20 @@
 from types import SimpleNamespace
 
+import pytest
+
 from admin.backend.services import trend_alerts
 
 
 def _settings(**overrides):
     values = {
         "trend_alert_min_doc_count": 5,
+        "trend_alert_window_hours": 48,
         "trend_alert_min_source_count": 3,
         "trend_alert_min_signal_score": 0.8,
         "trend_alert_change_point_min_signal_score": 0.74,
         "trend_alert_min_change_point_strength": 0.7,
         "trend_alert_max_per_7d": 2,
+        "trend_alert_max_per_workspace_7d": 0,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -57,6 +61,101 @@ def test_weekly_capacity_caps_alerts_to_two() -> None:
     assert trend_alerts._remaining_weekly_capacity(1, _settings()) == 1
     assert trend_alerts._remaining_weekly_capacity(2, _settings()) == 0
     assert trend_alerts._remaining_weekly_capacity(3, _settings()) == 0
+
+
+@pytest.mark.asyncio
+async def test_fair_candidate_query_filters_workspace_before_global_limit() -> None:
+    class Result:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return [
+                {
+                    "id": "design-1",
+                    "workspace_id": "design",
+                    "signal_score": 0.82,
+                    "doc_count": 7,
+                    "source_count": 4,
+                }
+            ]
+
+    class Session:
+        async def execute(self, statement, params):
+            query = str(statement)
+            assert params["max_per_workspace_7d"] == 1
+            assert "ROW_NUMBER() OVER" in query
+            assert "workspace_rank = 1" in query
+            assert query.index("workspace_rank = 1") < query.index("LIMIT :limit")
+            assert "COALESCE(sbw.sent_count_7d, 0) < :max_per_workspace_7d" in query
+            return Result()
+
+    rows = await trend_alerts._fetch_candidates(
+        Session(), settings=_settings(trend_alert_max_per_workspace_7d=1), limit=2
+    )
+    assert [row["id"] for row in rows] == ["design-1"]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_reports_fair_candidates_without_sending(monkeypatch) -> None:
+    class Session:
+        def __init__(self, engine):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    async def no_schema():
+        pass
+
+    async def sent_count(session):
+        return 0
+
+    async def candidates(session, *, settings, limit):
+        assert settings.trend_alert_max_per_workspace_7d == 1
+        return [
+            {
+                "id": "disruption-1",
+                "workspace_id": "disruption",
+                "title": "Disruption",
+                "signal_score": 0.9,
+                "doc_count": 7,
+                "source_count": 4,
+            },
+            {
+                "id": "design-1",
+                "workspace_id": "design",
+                "title": "Design",
+                "signal_score": 0.82,
+                "doc_count": 6,
+                "source_count": 3,
+            },
+        ]
+
+    async def unexpected_send(message):
+        pytest.fail("dry-run sent a Telegram message")
+
+    monkeypatch.setattr(trend_alerts, "ensure_trend_alerts_table", no_schema)
+    monkeypatch.setattr(trend_alerts, "get_settings", lambda: _settings(
+        trend_alerts_enabled=True,
+        trend_alert_max_per_run=2,
+        trend_alert_max_per_workspace_7d=1,
+    ))
+    monkeypatch.setattr(trend_alerts, "get_engine", lambda: None)
+    monkeypatch.setattr(trend_alerts, "AsyncSession", Session)
+    monkeypatch.setattr(trend_alerts, "_sent_alert_count_7d", sent_count)
+    monkeypatch.setattr(trend_alerts, "_fetch_candidates", candidates)
+    monkeypatch.setattr(trend_alerts, "send_telegram_alert_message", unexpected_send)
+
+    result = await trend_alerts.run_urgent_trend_alerts(dry_run=True)
+    assert result["sent"] == 0
+    assert result["max_per_workspace_7d"] == 1
+    assert [row["workspace_id"] for row in result["alerts"]] == [
+        "disruption", "design"
+    ]
 
 
 def test_alert_message_is_urgent_not_digest() -> None:

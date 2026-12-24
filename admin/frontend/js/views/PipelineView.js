@@ -361,12 +361,13 @@ export default {
             <div class="table-wrap">
               <table class="tbl tbl--fixed">
                 <colgroup>
-                  <col style="width:32%"><col style="width:22%"><col style="width:15%">
-                  <col style="width:15%"><col style="width:16%">
+                  <col style="width:27%"><col style="width:23%"><col style="width:9%">
+                  <col style="width:11%"><col style="width:15%"><col style="width:15%">
                 </colgroup>
                 <thead><tr>
                   <th>Stream</th><th>Group</th><th class="num">Lag</th>
-                  <th class="num">Pending</th><th class="num">Oldest pending</th>
+                  <th class="num">Pending</th><th class="num" title="С публикации старейшего задания">Возраст</th>
+                  <th class="num" title="Максимальное время с выдачи или перехвата задания">У consumer</th>
                 </tr></thead>
                 <tbody>
                   <tr v-for="(s, i) in streamRows" :key="i">
@@ -374,7 +375,8 @@ export default {
                     <td class="muted"><span class="ellip mono text-sm" style="display:block" :title="s.group">{{ s.group || '—' }}</span></td>
                     <td class="num mono" :class="Number(s.lag) ? '' : 'faint'">{{ fmtNum(s.lag || 0) }}</td>
                     <td class="num mono" :class="Number(s.pending) ? '' : 'faint'">{{ fmtNum(s.pending || 0) }}</td>
-                    <td class="num mono" :class="Number(s.oldest_pending_age_seconds) ? '' : 'faint'">{{ fmtDuration(s.oldest_pending_age_seconds || 0) }}</td>
+                    <td class="num mono" :class="Number(s.oldest_pending_age_seconds) ? '' : 'faint'">{{ s.oldest_pending_age_seconds == null ? '—' : fmtDuration(s.oldest_pending_age_seconds) }}</td>
+                    <td class="num mono">{{ s.max_pending_idle_seconds == null ? '—' : fmtDuration(s.max_pending_idle_seconds) }}</td>
                   </tr>
                 </tbody>
               </table>

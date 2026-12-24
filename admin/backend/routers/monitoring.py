@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 from typing import Any
 
@@ -11,7 +12,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from admin.backend.services.ntfy_alerts import (
+    alert_priority,
     format_alertmanager_message,
+    fully_resolved,
     ntfy_alerts_enabled,
     send_ntfy_alert_message,
 )
@@ -94,26 +97,19 @@ def _assert_alertmanager_token(request: Request) -> None:
 def _alert_delivery_key(payload: dict[str, Any]) -> str:
     status = str(payload.get("status") or "firing").strip().lower()
     group_key = str(payload.get("groupKey") or "").strip()
-    if group_key:
-        digest_source = f"{status}|{group_key}"
-    else:
-        common_labels = payload.get("commonLabels") or {}
-        alert_fingerprints = ",".join(
-            sorted(
-                str((alert.get("fingerprint") or "")).strip()
-                for alert in (payload.get("alerts") or [])
-                if str((alert.get("fingerprint") or "")).strip()
-            )
+    # Новый эпизод или новый участник группы заслуживает доставки даже в пределах TTL.
+    members = sorted(
+        (
+            str(alert.get("fingerprint") or json.dumps(alert.get("labels") or {}, sort_keys=True)),
+            str(alert.get("startsAt") or ""),
+            str(alert.get("status") or status),
         )
-        digest_source = "|".join(
-            [
-                status,
-                str(common_labels.get("alertname") or ""),
-                str(common_labels.get("severity") or ""),
-                str(common_labels.get("service") or common_labels.get("job") or ""),
-                alert_fingerprints,
-            ]
-        )
+        for alert in (payload.get("alerts") or [])
+    )
+    digest_source = json.dumps(
+        [group_key, status, members, payload.get("commonLabels") or {}, payload.get("truncatedAlerts") or 0],
+        sort_keys=True,
+    )
     digest = hashlib.sha256(digest_source.encode("utf-8")).hexdigest()
     return f"admin:alertmanager:delivery:{digest}"
 
@@ -160,13 +156,18 @@ async def _release_alert_delivery(payload: dict[str, Any]) -> None:
 async def _deliver_alert_message(payload: dict[str, Any], message: str) -> bool:
     attempts = 3
     delay_seconds = 2.0
+    resolved = fully_resolved(payload)
+    labels = payload.get("commonLabels") or {}
+    state = "Восстановлено" if resolved else "Проверить"
+    subject = labels.get("service") or labels.get("job") or "Alertmanager"
+    title = f"Frontier · {state} · {str(subject)[:60]}"
     for attempt in range(1, attempts + 1):
         try:
             delivered = await send_ntfy_alert_message(
                 message,
-                title="Frontier Alertmanager",
-                priority="high",
-                tags="warning,frontier",
+                title=title,
+                priority=alert_priority(payload),
+                tags="white_check_mark,frontier" if resolved else "frontier",
             )
         except Exception:
             delivered = False

@@ -431,7 +431,14 @@ def test_promtool_cases_reference_real_rules_and_real_series() -> None:
     assert not unknown_rules, (
         f"alerts.test.yml утверждает про правила, которых нет в alerts.yml: {unknown_rules}"
     )
-    unknown_series = sorted(_promtool_input_metrics() - _exporter_metric_names())
+    # up формирует сам Prometheus для каждой цели. Встроенную серию
+    # разрешаем только при существующем задании опроса worker.
+    builtins = set()
+    if "up" in _promtool_input_metrics():
+        config = yaml.safe_load((ALERTS_YML.parent / "prometheus.yml").read_text(encoding="utf-8"))
+        assert any(job.get("job_name") == "worker" for job in config["scrape_configs"])
+        builtins.add("up")
+    unknown_series = sorted(_promtool_input_metrics() - _exporter_metric_names() - builtins)
     assert not unknown_series, (
         f"alerts.test.yml подаёт на вход серии, которых экспортёр не печатает: "
         f"{unknown_series}. Тест проверял бы правило на данных, которых в проде не "

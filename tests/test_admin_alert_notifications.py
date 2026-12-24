@@ -5,6 +5,32 @@ import pytest
 
 from admin.backend.services import gigachat_balance, xray_health
 from admin.backend.services.ntfy_alerts import format_alertmanager_message
+from admin.backend.services import ntfy_alerts
+
+
+def test_only_complete_recovery_is_quiet_and_omits_old_remediation() -> None:
+    payload = {
+        "status": "resolved",
+        "commonLabels": {"alertname": "Disk", "service": "storage", "severity": "critical"},
+        "commonAnnotations": {"summary": "Диск полон", "action": "Освободите место"},
+        "alerts": [{"status": "resolved"}],
+    }
+    assert ntfy_alerts.alert_priority(payload) == "low"
+    assert "Действий не требуется" in format_alertmanager_message(payload)
+    assert "Освободите место" not in format_alertmanager_message(payload)
+    for patch in ({"truncatedAlerts": 2}, {"alerts": [{"status": "firing"}]}):
+        partial = {**payload, **patch}
+        assert ntfy_alerts.alert_priority(partial) != "low"
+        assert "Действий не требуется" not in format_alertmanager_message(partial)
+
+
+def test_group_shows_sources_and_action_before_truncation() -> None:
+    payload = {"status": "firing", "commonLabels": {"alertname": "FrontierSourceDatelessRatioJumped"},
+               "alerts": [{"labels": {"source_id": f"source-{i}", "workspace": "design"},
+                           "annotations": {"summary": "Пропала дата", "description": "x" * 5000}}
+                          for i in range(10)]}
+    message = format_alertmanager_message(payload)
+    assert "Что делать" in message and "source-9" in message
 
 
 def test_format_alertmanager_message_includes_core_context() -> None:
@@ -34,7 +60,7 @@ def test_format_alertmanager_message_includes_core_context() -> None:
     assert "Frontier FIRING: FrontierCoreServiceDown" in message
     assert "severity: CRITICAL" in message
     assert "service: worker" in message
-    assert "summary: Core Frontier service is down" in message
+    assert "Что случилось: Core Frontier service is down" in message
     assert "job=worker instance=worker:9090" in message
 
 

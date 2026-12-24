@@ -5,8 +5,8 @@ import json
 import logging
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +57,32 @@ logger = logging.getLogger(__name__)
 
 class RuntimeModeRequest(BaseModel):
     mode: str
+
+
+class WormsoftPlanRequest(BaseModel):
+    plan_id: str
+    requests_per_minute: int = Field(ge=1, le=10000)
+    expected_revision: str | None = None
+
+
+@router.get("/providers/wormsoft/plan")
+async def get_wormsoft_plan():
+    from admin.backend.services.wormsoft_plan import plan_snapshot
+    return await plan_snapshot()
+
+
+@router.post("/providers/wormsoft/plan")
+async def update_wormsoft_plan(request: WormsoftPlanRequest):
+    from admin.backend.services.wormsoft_plan import plan_from_catalog, save_plan, plan_snapshot
+    if not get_settings().wormsoft_runtime_profile_enabled:
+        raise HTTPException(409, "Runtime-профили ещё не включены в сервисах")
+    catalog = await fetch_wormsoft_limits()
+    try:
+        profile = plan_from_catalog(catalog, request.plan_id, request.requests_per_minute)
+        await save_plan(profile, request.expected_revision)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return await plan_snapshot()
 
 
 class LLMRoutingRequest(LLMRoutingSettings):

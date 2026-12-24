@@ -26,6 +26,7 @@ from admin.backend.services.pipeline_jobs import list_active_workspace_ids
 from admin.backend.services.trend_alerts import run_urgent_trend_alerts
 from admin.backend.services.wormsoft_limits import fetch_wormsoft_limits
 from admin.backend.services.xray_health import run_xray_health_check
+from scripts.backfill_display_titles import backfill as backfill_display_titles
 from shared.config import get_settings
 from shared.metrics import (
     note_admin_job_run,
@@ -1095,6 +1096,13 @@ async def scheduled_urgent_trend_alerts() -> dict[str, Any]:
         return result
 
 
+@_records_run_outcome("display_title_translation")
+async def scheduled_display_title_translation() -> dict[str, Any]:
+    completed, failed = await backfill_display_titles(limit=10)
+    logger.info("Display title translation completed=%s failed=%s", completed, failed)
+    return {"status": "ok" if not failed else "partial", "completed": completed, "failed": failed}
+
+
 @_records_run_outcome("xray_health_check")
 async def scheduled_xray_health_check() -> dict[str, Any]:
     if _xray_health_lock.locked():
@@ -1304,6 +1312,13 @@ def _build_scheduler() -> AsyncIOScheduler:
             timezone=timezone,
         ),
         id="urgent_trend_alerts",
+        jitter=min(60, settings.admin_scheduler_max_jitter_seconds),
+        **common_kwargs,
+    )
+    scheduler.add_job(
+        scheduled_display_title_translation,
+        CronTrigger.from_crontab(settings.admin_display_title_cron, timezone=timezone),
+        id="display_title_translation",
         jitter=min(60, settings.admin_scheduler_max_jitter_seconds),
         **common_kwargs,
     )

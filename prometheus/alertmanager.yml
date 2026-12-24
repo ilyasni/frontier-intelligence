@@ -1,26 +1,8 @@
 global:
   resolve_timeout: 5m
 
-# Маршрутизация.
-#
-# Штатный путь доставки — вебхук в admin, который форматирует сообщение и публикует
-# его в ntfy. Он остаётся основным: у него дедуп и человеческий формат.
-#
-# Проблема, ради которой появился второй путь: цепочка Prometheus -> Alertmanager -> admin
-# -> ntfy завязана на тот самый сервис, о падении которого надо сообщать. Замер за
-# 7 дней до правки: 135 провалов доставки из 296 (46%), и все они пришлись на окно, когда
-# admin лежал. То есть в момент аварии не доходило вообще ничего, включая FrontierAdminDown.
-#
-# Поэтому критические правила дублируются receiver'ом ntfy-direct, который ходит
-# в ntfy сам, минуя admin. У него отдельный bearer credential: отказ или компрометация
-# app credential не затрагивает независимый аварийный путь.
-#
-# Цена решения: на критический алерт приходит два сообщения. Это сознательно —
-# критические правила редки по построению, и потерять их дороже, чем получить дважды.
-# Точное число намеренно не названо: на 04.08.2026 их было 11 из 56, к вечеру того же
-# дня — 13 из 65, и зафиксированная в комментарии цифра устаревает быстрее, чем
-# кто-либо станет её править. Актуальное:
-#   curl -sS 127.0.0.1:9090/api/v1/rules | grep -c '"severity":"critical"'
+# Критические события Alertmanager доставляет сам, даже если admin недоступен.
+# Остальные сообщения форматирует admin. Сторож на хосте проверяет отказы доставки.
 route:
   receiver: ntfy-admin
   group_by: ['alertname', 'severity', 'service']
@@ -41,16 +23,27 @@ route:
       matchers:
         - notify="never"
 
-    # Критические — дублируем прямым путём и продолжаем обход, чтобы штатный
-    # путь через admin тоже отработал.
     - receiver: ntfy-direct
       matchers:
         - severity="critical"
-      continue: true
 
-    # Catch-all. Нужен явно: если бы его не было, критический алерт, совпавший
-    # с правилом выше, ушёл бы ТОЛЬКО прямым путём — receiver родительского
-    # маршрута не применяется, когда сработал хоть один дочерний.
+    # Остаток DLQ виден в ежедневном снимке Prometheus. В ntfy сообщаем о поступлении:
+    # окончание часового окна само по себе не означает, что запись обработана.
+    - receiver: blackhole
+      matchers: ['alertname="FrontierDlqNotEmpty"']
+    - receiver: ntfy-admin-event
+      matchers: ['alertname="FrontierDlqNewEntry"']
+      group_by: ['alertname', 'severity', 'service', 'stream']
+      # Серию отказов в одном stream объединяем. Повтор через окно свежести
+      # означает, что за это время в очередь поступила ещё как минимум одна запись.
+      group_interval: 5m
+      repeat_interval: 1h
+
+    # Дневная сводка читает историю firing за 24 часа, включая закрытые эпизоды.
+    - receiver: blackhole
+      matchers:
+        - alertname=~"Frontier(WormsoftFallbackBurst|OpenRouter(Text|Vision)FallbackBurst|SourceDatelessRatioJumped)"
+
     - receiver: ntfy-admin
 
 receivers:
@@ -58,7 +51,8 @@ receivers:
 
   - name: ntfy-admin
     webhook_configs:
-      - url: 'http://admin:8101/api/monitoring/alertmanager/webhook'
+      - &admin_webhook
+        url: 'http://admin:8101/api/monitoring/alertmanager/webhook'
         send_resolved: true
         max_alerts: 10
         # Дождаться трёх попыток ntfy по 15s и backoff 2s/4s в admin webhook.
@@ -72,14 +66,34 @@ receivers:
             username: alertmanager
             password: __ALERTMANAGER_WEBHOOK_TOKEN__
 
+  - name: ntfy-admin-event
+    webhook_configs:
+      - <<: *admin_webhook
+        send_resolved: false
+
   - name: ntfy-direct
     webhook_configs:
-      - url: '__NTFY_URL__?template=netwatch'
+      - url: '__NTFY_URL__?template=yes'
         send_resolved: true
         max_alerts: 3
         timeout: 15s
         http_config:
           follow_redirects: false
+          # ntfy читает шаблоны из заголовков и применяет их к JSON webhook.
+          # Сохраняем /topic, для которого nginx повторяет временные ошибки доставки.
+          http_headers:
+            Title:
+              values: ['Frontier · {{ if .truncatedAlerts }}Часть группы{{ else if eq .status "resolved" }}Восстановлено{{ else }}Срочно{{ end }} · {{ printf "%.70s" .commonLabels.alertname }}']
+            Priority:
+              values: ['{{ if and (not .truncatedAlerts) (eq .status "resolved") }}2{{ else }}5{{ end }}']
+            Message:
+              values:
+                - >-
+                  {{ if and (not .truncatedAlerts) (eq .status "resolved") }}Сигнал {{ .commonLabels.alertname }} снят. Действий не требуется.
+                  {{ else }}{{ range .alerts }}{{ if ne .status "resolved" }}Что случилось: {{ printf "%.110s" (default .labels.alertname .annotations.summary) }}.
+                  Объект: {{ printf "%.54s" (print (default "" .labels.stream) " " (default "" .labels.group) " " (default "" .labels.workspace) " " (default "" .labels.job) " " (default "" .labels.service) " " (default "" .labels.instance) | trim) }}.
+                  Что делать: {{ printf "%.146s" (default "Откройте правило в Prometheus на CT109 и проверьте журнал указанного сервиса." .annotations.action) }}{{ printf "\n" }}{{ end }}{{ end }}
+                  {{ if .truncatedAlerts }}Показана часть группы. Откройте {{ .commonLabels.alertname }} в Alertmanager на CT109 и проверьте остальные тревоги.{{ end }}{{ end }}
           authorization:
             type: Bearer
             credentials_file: /run/secrets/ntfy-alertmanager

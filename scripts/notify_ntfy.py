@@ -72,9 +72,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def publish(
-    url: str, credential_file: Path, message: str, timeout: float = 15
+    url: str, credential_file: Path, message: str, timeout: float = 15, *, recovered: bool = False
 ) -> None:
-    _publish(url, credential_file, message, timeout)
+    _publish(url, credential_file, message, timeout, recovered=recovered)
 
 
 def _publish(
@@ -84,6 +84,7 @@ def _publish(
     timeout: float = 15,
     *,
     _allow_http_loopback: bool = False,
+    recovered: bool = False,
 ) -> None:
     """HTTP loopback разрешается явно только для локальных transport-тестов."""
     topic = validate_url(url, _allow_http_loopback=_allow_http_loopback)
@@ -109,7 +110,7 @@ def _publish(
             "Authorization": f"Bearer {credential}",
             "Content-Type": "text/plain; charset=utf-8",
             "Title": "Frontier watchdog",
-            "Priority": "high",
+            "Priority": "low" if recovered else "high",
             "Tags": "warning,rotating_light",
         },
     )
@@ -141,10 +142,11 @@ def _publish(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("message", help="Одно сообщение watchdog")
+    parser.add_argument("--recovered", action="store_true")
     args = parser.parse_args()
     credential_file = Path(os.environ.get("NTFY_CREDENTIAL_FILE", ""))
     try:
-        publish(os.environ.get("NTFY_URL", ""), credential_file, args.message)
+        publish(os.environ.get("NTFY_URL", ""), credential_file, args.message, recovered=args.recovered)
     except DeliveryError as error:
         print(str(error), file=sys.stderr)
         return 1

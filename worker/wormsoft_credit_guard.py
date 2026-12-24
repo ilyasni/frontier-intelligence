@@ -1,16 +1,15 @@
-"""Wormsoft rolling credit-window throttle guard.
+"""Runtime admission uses fresh provider balance; local credits remain estimates.
 
-Wormsoft exposes no account-level remaining-credit endpoint, so usage is estimated
-from our own rolling counter in :class:`ProviderBudgetManager`. This guard sheds
-Wormsoft as a routing candidate once estimated usage in the configured window
-crosses the soft cap (and hard cap), diverting load to fallback providers. Successful
-usage is still metered when enforcement is disabled so rollout can run in shadow mode.
+Legacy deployments retain the existing rolling-window policy. Unknown HTTP
+outcomes are audited independently and never interpreted as zero spend.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
+from dataclasses import dataclass
 from typing import Any
 
 from shared.llm_control_plane import EXECUTION_ROLE_SHADOW, ExecutionReceipt
@@ -18,9 +17,14 @@ from shared.llm_routing import PROVIDER_WORMSOFT, normalize_provider
 from shared.metrics import (
     note_wormsoft_credit_accounting_error,
     note_wormsoft_credit_estimate,
+    set_wormsoft_account,
     set_wormsoft_credit_window,
 )
+from worker.wormsoft_reservations import hard_cap_ratio
 from worker.wormsoft_credit_estimator import WormsoftCreditEstimator
+from shared.wormsoft_account_balance import fetch_account_balance
+from shared.wormsoft_http import CapacityWait
+from shared.wormsoft_plan import WormsoftPlan, load_wormsoft_plan, load_wormsoft_estimator
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +44,24 @@ REASON_PRICING_UNKNOWN = "wormsoft_credit_pricing_unknown"
 # shared.config field wins), then WORMSOFT_CREDIT_FAIL_CLOSED env, default False =
 # current fail-open behaviour. Applied to the primary role only.
 _ENV_FAIL_CLOSED = "WORMSOFT_CREDIT_FAIL_CLOSED"
+
+
+@dataclass
+class WormsoftAdmission:
+    """Снимок только для одной основной текстовой попытки, без общего кеша."""
+    model: str
+    profile: WormsoftPlan | None = None
+    balance: dict | None = None
+
+    def take(self, profile, model):
+        balance, self.balance = self.balance, None
+        if not balance or self.model != model or self.profile != profile or profile.http_limits is None:
+            return None
+        now = time.time()
+        reset = balance["subscriptionLimitResetAt"]
+        if not 0 <= now - balance["request_started_at"] <= 1 or (reset and reset <= now):
+            return None
+        return balance
 
 
 class WormsoftCreditGuard:
@@ -93,16 +115,42 @@ class WormsoftCreditGuard:
         provider: str,
         execution_role: str,
         requested_model: str = "",
+        admission: WormsoftAdmission | None = None,
     ) -> tuple[bool, str]:
         """Return whether Wormsoft may be used given current rolling credit usage."""
         if normalize_provider(provider) != PROVIDER_WORMSOFT:
             return True, REASON_OK
-        if not self._enabled():
+        runtime = bool(getattr(self._settings, "wormsoft_runtime_profile_enabled", False))
+        profile = None
+        estimator = self._estimator
+        if runtime:
+            try:
+                from shared.wormsoft_credit_ledger import credit_history
+                redis = await self._budget_manager._client()
+                profile = await load_wormsoft_plan(redis, self._settings, service_name=self._service_name)
+                estimator = await load_wormsoft_estimator(redis)
+                history = await credit_history(redis, window_seconds=profile.window_seconds)
+                # Still validate ledger integrity, but freshness of local estimates
+                # is not the provider's balance. Unknown outcomes remain audited.
+                del history
+            except Exception:
+                logger.warning("wormsoft_runtime_profile_read_failed", exc_info=True)
+                return False, REASON_READ_FAILED
+        account = None
+        if runtime:
+            try:
+                account = await fetch_account_balance(self._settings, profile)
+            except CapacityWait:
+                raise
+            except Exception:
+                logger.warning("wormsoft_account_limits_unavailable")
+                return False, "wormsoft_account_limits_unavailable"
+        if not runtime and not self._enabled():
             return True, REASON_OK
-        limit = float(getattr(self._settings, "wormsoft_credit_window_limit", 3000000.0) or 0.0)
+        limit = profile.credit_limit if profile else float(getattr(self._settings, "wormsoft_credit_window_limit", 3000000.0) or 0.0)
         if limit <= 0:
             return True, REASON_OK
-        if requested_model and not self._estimator.supports_model(requested_model):
+        if requested_model and not estimator.supports_model(requested_model):
             note_wormsoft_credit_accounting_error(
                 self._service_name,
                 "estimate",
@@ -114,7 +162,9 @@ class WormsoftCreditGuard:
             )
             return False, REASON_PRICING_UNKNOWN
         soft_ratio = float(getattr(self._settings, "wormsoft_credit_soft_cap_ratio", 0.8) or 0.8)
-        hard_ratio = float(getattr(self._settings, "wormsoft_credit_hard_cap_ratio", 0.95) or 0.95)
+        hard_ratio = hard_cap_ratio(self._settings)
+        if hard_ratio <= 0:
+            return False, REASON_HARD_CAP
         shadow_soft_ratio = soft_ratio
         if execution_role == EXECUTION_ROLE_SHADOW:
             shadow_soft_ratio = float(
@@ -130,7 +180,7 @@ class WormsoftCreditGuard:
         try:
             used = await self._budget_manager.credit_window_usage(
                 provider=PROVIDER_WORMSOFT,
-                window_seconds=self._window_seconds(),
+                window_seconds=profile.window_seconds if profile else self._window_seconds(),
             )
         except Exception:
             note_wormsoft_credit_accounting_error(
@@ -140,7 +190,7 @@ class WormsoftCreditGuard:
             )
             # Optional shadow work must never spend blind. Primary remains fail-open by
             # default and can be hardened explicitly after Redis availability is proven.
-            if execution_role == EXECUTION_ROLE_SHADOW or self._fail_closed():
+            if runtime or execution_role == EXECUTION_ROLE_SHADOW or self._fail_closed():
                 logger.warning("wormsoft_credit_window_read_failed_fail_closed", exc_info=True)
                 return False, REASON_READ_FAILED
             logger.debug("wormsoft_credit_window_read_failed", exc_info=True)
@@ -152,6 +202,11 @@ class WormsoftCreditGuard:
             soft_cap_ratio=soft_ratio,
             hard_cap_ratio=hard_ratio,
         )
+        if account is not None:
+            # Account endpoint is fetched for this decision, never stale fallback.
+            # Ignore boost credits conservatively. Local metric above stays estimated.
+            set_wormsoft_account(self._service_name, account, limit)
+            used = max(0.0, limit - account["subscriptionLimit"])
         if hard_cap > 0 and used >= hard_cap:
             return False, REASON_HARD_CAP
         if (
@@ -160,11 +215,46 @@ class WormsoftCreditGuard:
             and used >= shadow_soft_cap
         ):
             return False, REASON_SOFT_CAP
+        if (admission is not None and account is not None and profile.http_limits is not None
+                and execution_role != EXECUTION_ROLE_SHADOW and requested_model == admission.model):
+            admission.profile, admission.balance = profile, account.copy()
         return True, REASON_OK
 
     async def record(self, receipt: ExecutionReceipt) -> None:
         """Record actual Wormsoft credit spend into the rolling window."""
         if normalize_provider(receipt.actual_provider) != PROVIDER_WORMSOFT:
+            return
+        if getattr(self._settings, "wormsoft_runtime_profile_enabled", False):
+            # Cost was pinned to the pricing snapshot before this request started.
+            # Never reprice completed requests after a catalog or plan change.
+            try:
+                if receipt.cost_estimate is None:
+                    if receipt.status in {"ok", "success"}:
+                        raise RuntimeError("wormsoft successful receipt lacks credit cost")
+                    return
+                request_id = receipt.budget_attribution.get("wormsoft_accounting_id", "")
+                if not request_id:
+                    raise RuntimeError("wormsoft successful receipt lacks accounting marker")
+                redis = await self._budget_manager._client()
+                if not receipt.budget_attribution.get("wormsoft_accounting_managed"):
+                    await self._budget_manager.add_credit_usage(
+                        provider=PROVIDER_WORMSOFT, credits=receipt.cost_estimate,
+                        window_seconds=60, request_id=request_id,
+                    )
+                profile = await load_wormsoft_plan(redis, self._settings, service_name=self._service_name)
+                used = await self._budget_manager.credit_window_usage(provider=PROVIDER_WORMSOFT, window_seconds=profile.window_seconds)
+                set_wormsoft_credit_window(self._service_name, used=used, limit=profile.credit_limit,
+                    soft_cap_ratio=float(getattr(self._settings, "wormsoft_credit_soft_cap_ratio", .8)),
+                    hard_cap_ratio=hard_cap_ratio(self._settings))
+                components = receipt.budget_attribution.get("wormsoft_credit_components", {})
+                note_wormsoft_credit_estimate(self._service_name, receipt.task, receipt.requested_model,
+                    receipt.actual_model, receipt.execution_role, input_credits=components.get("input", 0), output_credits=components.get("output", 0),
+                    cache_credits=components.get("cache", 0), total_credits=receipt.cost_estimate)
+            except Exception:
+                # Preserve the successful upstream response. The marker written before
+                # HTTP remains unresolved and makes history incomplete after 180s.
+                note_wormsoft_credit_accounting_error(self._service_name, "write", "runtime_ledger_error")
+                logger.exception("wormsoft_credit_record_unresolved")
             return
         budget = dict(receipt.budget_attribution or {})
         pricing_model = str(budget.get("model") or receipt.requested_model or "").strip()
@@ -215,9 +305,7 @@ class WormsoftCreditGuard:
                 soft_cap_ratio=float(
                     getattr(self._settings, "wormsoft_credit_soft_cap_ratio", 0.8) or 0.8
                 ),
-                hard_cap_ratio=float(
-                    getattr(self._settings, "wormsoft_credit_hard_cap_ratio", 0.95) or 0.95
-                ),
+                hard_cap_ratio=hard_cap_ratio(self._settings),
             )
         except Exception:
             note_wormsoft_credit_accounting_error(

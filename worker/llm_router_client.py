@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import logging
 import time
@@ -9,6 +10,8 @@ import uuid
 from typing import Any
 
 from shared.config import get_settings
+from shared.wormsoft_http import CapacityWait
+from worker.enrichment_stage import UnknownStage, dispatch, scope
 from shared.llm_control_plane import (
     CONTROL_PLANE_POLICY_REDIS_KEY,
     EXECUTION_ROLE_PRIMARY,
@@ -55,7 +58,9 @@ from worker.openrouter_guard import OpenRouterFreeGuard, OpenRouterVisionGuard
 from worker.openrouter_text_client import OpenRouterTextClient, OpenRouterTextError
 from worker.polza_client import PolzaVisionClient
 from worker.polza_text_client import PolzaTextClient
+from worker.cloudru_embeddings import CloudRuEmbeddingsClient
 from worker.provider_adapters import (
+    CloudRuEmbeddingsAdapter,
     GigaChatAdapter,
     OpenRouterAdapter,
     PolzaAdapter,
@@ -159,6 +164,10 @@ class LLMRouterClient:
                 giga_client=self._giga,
             ),
         }
+        self._cloudru = None
+        if getattr(self._settings, "embeddings_provider", "gigachat") == "cloudru":
+            self._cloudru = CloudRuEmbeddingsClient(settings=self._settings, redis=redis)
+            self._provider_adapters["cloudru"] = CloudRuEmbeddingsAdapter(settings=self._settings, client=self._cloudru)
         self._last_routing_decision: RoutingDecision | None = None
         self._last_execution_receipt: ExecutionReceipt | None = None
 
@@ -177,6 +186,8 @@ class LLMRouterClient:
         await self._openrouter.close()
         await self._wormsoft.close()
         await self._giga.close()
+        if self._cloudru is not None:
+            await self._cloudru.close()
 
     @property
     def runtime_mode(self) -> str:
@@ -757,15 +768,7 @@ class LLMRouterClient:
         else:
             response = await self._polza.vision(image_bytes)
         if fallback_reason:
-            return GigaChatResponse(
-                content=response.content,
-                model=response.model,
-                requested_model=response.requested_model,
-                provider=response.provider,
-                usage=response.usage,
-                parsed=response.parsed,
-                fallback_reason=fallback_reason,
-            )
+            return replace(response, fallback_reason=fallback_reason)
         return response
 
     async def _vision_gigachat_with_reason(
@@ -776,15 +779,7 @@ class LLMRouterClient:
     ) -> GigaChatResponse:
         response = await self._vision_gigachat(image_bytes, prompt)
         if fallback_reason:
-            return GigaChatResponse(
-                content=response.content,
-                model=response.model,
-                requested_model=response.requested_model,
-                provider=response.provider,
-                usage=response.usage,
-                parsed=response.parsed,
-                fallback_reason=fallback_reason,
-            )
+            return replace(response, fallback_reason=fallback_reason)
         return response
 
     async def _vision_fallback(
@@ -1010,15 +1005,7 @@ class LLMRouterClient:
                 response = await adapter.vision(resolved_request)
                 latency_ms = (time.monotonic() - started_at) * 1000.0
                 if fallback_reason and not response.fallback_reason:
-                    response = GigaChatResponse(
-                        content=response.content,
-                        model=response.model,
-                        requested_model=response.requested_model,
-                        provider=response.provider,
-                        usage=response.usage,
-                        parsed=response.parsed,
-                        fallback_reason=fallback_reason,
-                    )
+                    response = replace(response, fallback_reason=fallback_reason)
                 await self._record_provider_success(attempt_provider, effective_model)
                 attempt_outcomes.append(AttemptOutcome(provider=attempt_provider, model=effective_model, status="ok", actual_model=response.actual_model))
                 decision = self._routing_decision(
@@ -1056,7 +1043,7 @@ class LLMRouterClient:
                     fallback_reason=response.fallback_reason,
                     latency_ms=latency_ms,
                     cost_estimate=cost_estimate,
-                    budget_attribution=reservation,
+                    budget_attribution={**reservation, 'wormsoft_accounting_id': response.wormsoft_accounting_id, 'wormsoft_accounting_managed': response.wormsoft_accounting_managed, 'wormsoft_credit_components': response.wormsoft_credit_components},
                     decision=decision,
                     attempts=attempt_outcomes,
                 )
@@ -1076,6 +1063,9 @@ class LLMRouterClient:
                     primary_receipt=receipt,
                 )
                 return response
+            except CapacityWait:
+                await self._budget_manager.release(reservation)
+                raise
             except Exception as exc:
                 last_error = exc
 
@@ -1757,7 +1747,7 @@ class LLMRouterClient:
                         fallback_reason=response.fallback_reason,
                         latency_ms=(time.monotonic() - started_at) * 1000.0,
                         cost_estimate=cost_estimate,
-                        budget_attribution=reservation,
+                    budget_attribution={**reservation, 'wormsoft_accounting_id': response.wormsoft_accounting_id, 'wormsoft_accounting_managed': response.wormsoft_accounting_managed, 'wormsoft_credit_components': response.wormsoft_credit_components},
                         decision=self._routing_decision(
                             task=task,
                             task_family=task_family,
@@ -1844,7 +1834,7 @@ class LLMRouterClient:
                         fallback_reason=response.fallback_reason,
                         latency_ms=(time.monotonic() - started_at) * 1000.0,
                         cost_estimate=cost_estimate,
-                        budget_attribution=reservation,
+                    budget_attribution={**reservation, 'wormsoft_accounting_id': response.wormsoft_accounting_id, 'wormsoft_accounting_managed': response.wormsoft_accounting_managed, 'wormsoft_credit_components': response.wormsoft_credit_components},
                         decision=self._routing_decision(
                             task=task,
                             task_family=task_family,
@@ -1868,6 +1858,9 @@ class LLMRouterClient:
                     "routing_shadow_execution_finished",
                     result.model_dump(),
                 )
+                return
+            except CapacityWait:
+                await self._budget_manager.release(reservation)
                 return
             except Exception as exc:
                 await self._budget_manager.release(reservation)
@@ -2240,6 +2233,9 @@ class LLMRouterClient:
         max_tokens: int = 1024,
     ) -> GigaChatResponse:
         await self.refresh_runtime_overrides()
+        active = dispatch.get()
+        if active and active.uncertain:
+            raise UnknownStage("prior_polza_outcome_unknown")
         if task not in ROUTABLE_LLM_TASKS and not provider_override:
             return await self._chat_gigachat(
                 system,
@@ -2473,8 +2469,11 @@ class LLMRouterClient:
                 task_family=task_family,
             )
             started_at = time.monotonic()
+            response = None
             try:
                 response = await adapter.execute(resolved_request)
+                if active:
+                    active.potentially_billed = True
                 latency_ms = (time.monotonic() - started_at) * 1000.0
                 await self._record_provider_success(attempt_provider, effective_model)
                 attempt_outcomes.append(
@@ -2486,15 +2485,7 @@ class LLMRouterClient:
                     )
                 )
                 if fallback_reason and not response.fallback_reason:
-                    response = GigaChatResponse(
-                        content=response.content,
-                        model=response.model,
-                        requested_model=response.requested_model,
-                        provider=response.provider,
-                        usage=response.usage,
-                        parsed=response.parsed,
-                        fallback_reason=fallback_reason,
-                    )
+                    response = replace(response, fallback_reason=fallback_reason)
                 decision = self._routing_decision(
                     task=task,
                     task_family=task_family,
@@ -2530,7 +2521,7 @@ class LLMRouterClient:
                     fallback_reason=response.fallback_reason,
                     latency_ms=latency_ms,
                     cost_estimate=cost_estimate,
-                    budget_attribution=reservation,
+                    budget_attribution={**reservation, 'wormsoft_accounting_id': response.wormsoft_accounting_id, 'wormsoft_accounting_managed': response.wormsoft_accounting_managed, 'wormsoft_credit_components': response.wormsoft_credit_components},
                     decision=decision,
                     attempts=attempt_outcomes,
                 )
@@ -2553,7 +2544,19 @@ class LLMRouterClient:
                     primary_receipt=receipt,
                 )
                 return response
+            except CapacityWait:
+                await self._budget_manager.release(reservation)
+                raise
             except Exception as exc:
+                if response is not None:
+                    logger.error("llm_post_response_error operation=%s error_type=%s",
+                                 scope.get().operation, type(exc).__name__)
+                    return response
+                if active and attempt_provider == PROVIDER_POLZA and getattr(exc, "status_code", None) not in {400, 401, 403, 404, 429}:
+                    active.uncertain = True
+                    logger.error("polza_outcome_unknown operation=%s error_type=%s",
+                                 scope.get().operation, type(exc).__name__)
+                    raise UnknownStage("polza_outcome_unknown") from None
                 last_error = exc
 
             last_provider_error = adapter.normalize_error(last_error, model=effective_model)

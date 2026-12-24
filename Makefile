@@ -1,4 +1,4 @@
-.PHONY: up-core up-all up-ingest up-worker up-mcp up-admin up-monitor check-profiles down logs init shell ps restart
+.PHONY: up-core up-all up-ingest up-worker up-mcp up-admin up-monitor check-profiles down logs init shell ps restart healthz stream-info
 
 COMPOSE=docker compose
 
@@ -96,10 +96,17 @@ shell-%:
 	$(COMPOSE) exec $* /bin/sh
 
 healthz:
-	@curl -sf http://localhost:8090/v1/models && echo "gpt2giga-proxy: OK" || echo "gpt2giga-proxy: FAIL"
-	@curl -sf http://localhost:6333/readyz && echo "qdrant: OK" || echo "qdrant: FAIL"
-	@docker compose exec -T redis redis-cli ping | grep -q PONG && echo "redis: OK" || echo "redis: FAIL"
+	@failed=0; \
+	for probe in gpt2giga-proxy:8090/v1/models qdrant:6333/readyz; do \
+	  if curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$${probe#*:}"; then \
+	    echo "$${probe%%:*}: OK"; \
+	  else echo "$${probe%%:*}: FAIL"; failed=1; fi; \
+	done; \
+	if timeout 10 $(COMPOSE) exec -T redis redis-cli ping | grep -qx PONG; then \
+	  echo "redis: OK"; \
+	else echo "redis: FAIL"; failed=1; fi; \
+	exit $$failed
 
 stream-info:
-	docker compose exec redis redis-cli XLEN stream:posts:parsed
-	docker compose exec redis redis-cli XINFO GROUPS stream:posts:parsed 2>/dev/null || echo "No consumer groups yet"
+	$(COMPOSE) exec -T redis redis-cli XLEN stream:posts:parsed
+	$(COMPOSE) exec -T redis redis-cli XINFO GROUPS stream:posts:parsed

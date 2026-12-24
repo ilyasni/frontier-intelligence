@@ -106,11 +106,11 @@ async def _send_xray_alert(streak: int, failed: list[ProbeResult], total: int) -
             failed_bits.append(f"- {item.url} [{status}]")
     text = "\n".join(
         [
-            "Frontier XRAY degraded",
+            "Frontier: несколько проверок через XRAY подряд завершились ошибкой.",
+            "Что делать: проверьте соединение XRAY на CT109 и журналы xray и ingest за время сбоя.",
             f"failed probes: {len(failed)}/{total}",
             f"consecutive degraded checks: {streak}",
             *failed_bits,
-            "action: verify xray upstream and restart xray+ingest if needed",
         ]
     )
     text = truncate_ntfy_message(

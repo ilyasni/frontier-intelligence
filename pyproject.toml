@@ -27,4 +27,5 @@ testpaths = ["tests"]
 markers = [
     "unit: fast tests, no external services",
     "integration: require running Docker services (redis, neo4j, postgres)",
+    "e2e: require a complete service stack",
 ]

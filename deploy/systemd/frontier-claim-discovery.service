@@ -1,0 +1,12 @@
+[Unit]
+Description=Frontier verified claim discovery and publication
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/frontier-intelligence
+ExecStart=/bin/bash /opt/frontier-intelligence/scripts/run_claim_signals.sh --apply --max-new-candidates 20
+TimeoutStartSec=4h
+# Код 2: batch отложен или новые кандидаты ожидают смысловой приёмки.
+SuccessExitStatus=2

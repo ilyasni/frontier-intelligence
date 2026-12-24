@@ -69,6 +69,17 @@ def test_alertmanager_preserves_blackholes_and_delivers_every_page_via_admin() -
     ]
 
 
+def test_dlq_backlog_is_digest_only_and_arrivals_do_not_send_all_clear() -> None:
+    config = _load_yaml(ALERTMANAGER_CONFIG)
+    routes = {tuple(route.get("matchers", [])): route for route in config["route"]["routes"]}
+    assert routes[('alertname="FrontierDlqNotEmpty"',)]["receiver"] == "blackhole"
+    arrival = routes[('alertname="FrontierDlqNewEntry"',)]
+    assert arrival["receiver"] == "ntfy-admin-event" and "stream" in arrival["group_by"]
+    assert (arrival["group_interval"], arrival["repeat_interval"]) == ("5m", "1h")
+    hook = _receiver(config, arrival["receiver"])["webhook_configs"][0]
+    assert hook == {**_receiver(config, "ntfy-admin")["webhook_configs"][0], "send_resolved": False}
+
+
 def test_critical_pages_also_take_an_independent_authenticated_ntfy_path() -> None:
     """Critical alerts must survive admin failure without putting a bearer token in YAML."""
     config = _load_yaml(ALERTMANAGER_CONFIG)
@@ -81,20 +92,22 @@ def test_critical_pages_also_take_an_independent_authenticated_ntfy_path() -> No
         {
             "receiver": "ntfy-direct",
             "matchers": ['severity="critical"'],
-            "continue": True,
         }
     ]
 
     direct = _receiver(config, "ntfy-direct")
     assert "telegram_configs" not in direct
+    headers = direct["webhook_configs"][0]["http_config"]["http_headers"]
+    assert set(headers) == {"Title", "Priority", "Message"}
     assert direct["webhook_configs"] == [
         {
-            "url": "__NTFY_URL__?template=netwatch",
+            "url": "__NTFY_URL__?template=yes",
             "send_resolved": True,
             "max_alerts": 3,
             "timeout": "15s",
             "http_config": {
                 "follow_redirects": False,
+                "http_headers": headers,
                 "authorization": {
                     "type": "Bearer",
                     "credentials_file": "/run/secrets/ntfy-alertmanager",

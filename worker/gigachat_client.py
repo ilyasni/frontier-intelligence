@@ -585,6 +585,7 @@ class GigaChatClient:
                         requested_model=fallback_model,
                         provider="gigachat",
                         usage=usage,
+                        finish_reason=getattr(resp.choices[0], "finish_reason", None),
                     )
             self._observe_rate_limit(exc, task)
             note_gigachat_request(self._service_name, task, model, "error")
@@ -596,6 +597,7 @@ class GigaChatClient:
             requested_model=model,
             provider="gigachat",
             usage=usage,
+            finish_reason=getattr(resp.choices[0], "finish_reason", None),
         )
 
     async def _vision_request(
@@ -633,6 +635,7 @@ class GigaChatClient:
             requested_model=model,
             provider="gigachat",
             usage=usage,
+            finish_reason=getattr(resp.choices[0], "finish_reason", None),
             parsed=parsed,
         )
 

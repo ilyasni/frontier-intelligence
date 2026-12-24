@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -11,6 +13,27 @@ from openai import AsyncOpenAI
 
 from shared.metrics import note_llm_request, note_llm_usage, note_rate_limit_event
 from worker.llm_types import GigaChatResponse, usage_from_openai_response
+
+
+logger = logging.getLogger(__name__)
+
+_ENRICHMENT_TASKS = frozenset({"relevance", "concepts", "valence", "relevance_concepts"})
+
+
+def _observe_polza_reasoning(task: str, response: Any) -> None:
+    # Не сохраняем содержимое и скрытое рассуждение. В истории провайдера
+    # нулевой счётчик может отсутствовать, поэтому сверяем его с ответом API.
+    try:
+        details = getattr(getattr(response, "usage", None), "completion_tokens_details", None)
+        tokens = getattr(details, "reasoning_tokens", None)
+        generation = getattr(response, "id", None)
+        digest = hashlib.sha256(generation.encode()).hexdigest() if generation else "unknown"
+        logger.info(
+            "polza_enrichment_reasoning task=%s effort=none reasoning_tokens=%s receipt_hash=%s",
+            task, tokens if type(tokens) is int and tokens >= 0 else "unknown", digest,
+        )
+    except Exception:
+        logger.warning("polza_enrichment_observation_failed task=%s", task)
 
 
 def extract_message_text(message_content: Any) -> str:
@@ -78,7 +101,7 @@ class OpenAICompatTextClient:
             api_key=self._api_key or "missing",
             http_client=self._http_client,
             default_headers=dict(default_headers or {}),
-            max_retries=2,
+            max_retries=0 if self.provider_name == "polza" else 2,
         )
 
     async def close(self) -> None:
@@ -147,6 +170,13 @@ class OpenAICompatTextClient:
         if not model:
             raise ValueError(f"{self.provider_name}_model_missing task={task}")
 
+        # Настройка относится к фактически выбранной модели, включая fallback.
+        # Не затрагивает прикладное поле reasoning в JSON и выбор площадки.
+        no_reasoning = (
+            self.provider_name == "polza"
+            and model == "google/gemma-4-31b-it"
+            and task in _ENRICHMENT_TASKS
+        )
         try:
             await self._acquire_request_slot()
             try:
@@ -158,10 +188,13 @@ class OpenAICompatTextClient:
                     ],
                     temperature=0.1,
                     max_tokens=max_tokens,
+                    extra_body={"reasoning": {"effort": "none"}} if no_reasoning else None,
                 )
             finally:
                 self._release_request_slot()
             resp = raw.parse()
+            if no_reasoning:
+                _observe_polza_reasoning(task, resp)
             usage = usage_from_openai_response(resp)
             actual_model = str(getattr(resp, "model", model) or model)
             content = extract_message_text(resp.choices[0].message.content)
@@ -189,6 +222,7 @@ class OpenAICompatTextClient:
                 requested_model=model,
                 provider=self.provider_name,
                 usage=usage,
+                finish_reason=getattr(resp.choices[0], "finish_reason", None),
             )
         except OpenAICompatTextError:
             raise

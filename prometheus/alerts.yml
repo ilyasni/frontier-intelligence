@@ -22,7 +22,8 @@ groups:
           service: worker
           notify: ntfy
         annotations:
-          summary: "Стадия {{ $labels.stage }} даёт ошибки пачками"
+          action: "Сверьте ошибки указанной стадии с отставанием очереди и последними успешными заданиями."
+          summary: "На стадии {{ $labels.stage }} за час около {{ $value | humanize }} ошибок"
           description: "На стадии {{ $labels.stage }} за час накопилось {{ $value }} исходов outcome=error. Разрез по воркспейсам: sum by (workspace) (increase(frontier_pipeline_stage_total{stage=\"{{ $labels.stage }}\",outcome=\"error\"}[1h])). До появления этого счётчика такой всплеск не был виден ничем: статус стадии писался только в indexing_status, то есть существовал как состояние, но не как поток."
 
       # Тихая потеря на самом входе: xadd не удался, событие не попало в стрим,
@@ -114,6 +115,30 @@ groups:
       # Пункт 12 реестра. Ключа DLQ в Redis нет вовсе, поэтому ноль печатается
       # экспортёром ЯВНО — иначе «poison не случался» и «DLQ не наблюдается»
       # были бы одним и тем же пустым местом.
+      - alert: FrontierDlqNewEntry
+        expr: >-
+          max by (stream) (frontier_redis_dlq_length) > 0
+          and on (stream)
+          (max by (stream) (frontier_redis_dlq_latest_entry_timestamp_seconds > 0) > time() - 3600)
+          and on (stream)
+          (max by (stream) (frontier_redis_dlq_latest_entry_timestamp_seconds) <= time() + 30)
+        for: 1m
+        labels: {severity: warning, service: worker, notify: ntfy}
+        annotations:
+          description: "Возраст последней записи определяется по ID Redis даже при неизменной длине очереди."
+          summary: "За последний час в очередь ошибок {{ $labels.stream }} поступили новые данные."
+          action: "Сегодня проверьте error и post_id новой записи. Перед повторной обработкой сверьте, завершилось ли задание."
+      - alert: FrontierDlqArrivalCheckUnavailable
+        expr: >-
+          max by (stream) (frontier_redis_dlq_length) > 0
+          unless on (stream)
+          (max by (stream) (frontier_redis_dlq_latest_entry_timestamp_seconds > 0) <= time() + 30)
+        for: 10m
+        labels: {severity: warning, service: admin, notify: ntfy}
+        annotations:
+          description: "По длине очереди нельзя определить, поступали ли за последний час новые ошибки."
+          summary: "В очереди {{ $labels.stream }} есть записи, но время последнего поступления неизвестно."
+          action: "Проверьте метрику frontier_redis_dlq_latest_entry_timestamp_seconds в admin и доступность чтения метаданных Redis."
       - alert: FrontierDlqNotEmpty
         expr: max by (stream) (frontier_redis_dlq_length) > 0
         for: 10m
@@ -122,6 +147,7 @@ groups:
           service: worker
           notify: ntfy
         annotations:
+          action: "Проверьте error и post_id у новой записи DLQ. Перед повторной обработкой сверьте результат поста."
           summary: "В DLQ {{ $labels.stream }} лежат сообщения"
           description: "{{ $value }} poison-сообщений в {{ $labels.stream }}. Механизм «сохранить и разобрать позже» существовал только в половине «сохранить»: консьюмера у DLQ нет, разбирать надо руками — XRANGE {{ $labels.stream }} - + COUNT 10 и смотреть поле error."
 
@@ -153,6 +179,7 @@ groups:
           service: worker
           notify: ntfy
         annotations:
+          action: "Проверьте потребителя указанной группы Redis и его журнал за время разрыва."
           summary: "Тримминг съел недоставленное: {{ $labels.stream }}/{{ $labels.group }}"
           description: "last-delivered-id группы {{ $labels.group }} старше первой уцелевшей записи {{ $labels.stream }}: MAXLEN срезал сообщения ДО того, как их прочитали. Они потеряны безвозвратно. lag и pending при этом нулевые — отстающих записей больше не существует, ровно та тишина, что сопровождала Redis-OOM 31.07.2026. Смотри, не встал ли потребитель, и подними STREAM_MAXLEN, если поток вырос."
 
@@ -251,6 +278,7 @@ groups:
           service: monitoring
           notify: ntfy
         annotations:
+          action: "На CT109 проверьте состояние Redis и PostgreSQL и журнал задачи проверки хранилищ."
           summary: "Экспортёр не может опросить Redis или PostgreSQL"
           description: "Признак живости одного из двух ключевых хранилищ равен нулю дольше 15 минут. Либо база не отвечает, либо `docker exec` из-под cron-пользователя перестал работать — проверь обе версии, вторая тихая."
 
@@ -316,6 +344,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "Проверьте остаток токенов в кабинете GigaChat и приостановите необязательные задания."
           summary: "GigaChat token balance is below 100k"
           description: "Remaining {{ $labels.usage }} balance is {{ $value }} tokens. Top up package tokens to avoid 402 Payment Required and false dropped posts."
 
@@ -327,6 +356,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "Проверьте последнюю успешную синхронизацию баланса в admin и журнал scheduler."
           summary: "GigaChat balance refresh is stale"
           description: "Admin has not refreshed GigaChat balance metrics for more than 30 minutes. Check scheduler health, OAuth, proxy, and GigaChat API reachability."
 
@@ -360,7 +390,8 @@ groups:
           service: worker
           notify: ntfy
         annotations:
-          summary: "Wormsoft fallback traffic is spiking"
+          action: "Проверьте причину переключения и результат заданий. Если резерв справился, сверьте его расход в дневном отчёте."
+          summary: "Участились переключения с Wormsoft на резерв"
           description: "Wormsoft provider fallbacks for {{ $labels.service }}/{{ $labels.task }} (reason={{ $labels.reason }}) increased by {{ $value }} in 15 minutes. Check Wormsoft availability, timeout profile, or model routing."
 
       - alert: FrontierWormsoftChainEscalationBurst
@@ -437,8 +468,41 @@ groups:
           service: worker
           notify: ntfy
         annotations:
-          summary: "Wormsoft account reached its credit hard threshold"
+          action: "Откройте лимиты Wormsoft в Frontier. Сверьте текущее окно, время сброса и задания, ушедшие на платный резерв."
+          summary: "Расход в текущем окне Wormsoft достиг установленного порога"
           description: "Account-wide Wormsoft usage stayed above the configured hard threshold for 10 minutes (ratio={{ $value }}). Expect local throttling or fallback unless the credit window resets soon."
+
+      - alert: FrontierWormsoftReservationUnresolved
+        expr: |
+          max(
+            (frontier_wormsoft_reservation_count{state=~"overdue|unresolved|orphan"} > 0)
+            and on(job, instance) (time() - frontier_wormsoft_reservation_observed_timestamp_seconds < 180)
+            and on(job, instance) (frontier_wormsoft_reservation_observed_timestamp_seconds <= time())
+          ) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: worker
+          notify: ntfy
+        annotations:
+          summary: "Остались неподтверждённые резервы Wormsoft"
+          description: "Более пяти минут есть незакрытые попытки или резервы с неизвестной стоимостью."
+          action: "Сверьте request_id с журналом и балансом. Не снимайте резерв без подтверждения."
+
+      - alert: FrontierWormsoftReservationMonitorStale
+        expr: |
+          max(up{job="worker"} == 1 unless on(job, instance)
+            ((time() - frontier_wormsoft_reservation_observed_timestamp_seconds < 180)
+             and (frontier_wormsoft_reservation_observed_timestamp_seconds <= time()))) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: worker
+          notify: ntfy
+        annotations:
+          summary: "Нет актуального снимка резервов Wormsoft"
+          description: "Worker доступен, но свежие данные о резервах из Redis отсутствуют."
+          action: "Проверьте журнал worker и чтение резервов из Redis."
 
       - alert: FrontierWormsoftLocalThrottleBurst
         expr: sum by (service, reason) (increase(frontier_llm_throttle_events_total{service="worker",provider="wormsoft"}[15m])) >= 20
@@ -663,18 +727,20 @@ groups:
           service: worker
           notify: ntfy
         annotations:
-          summary: "OpenRouter vision fallback traffic is spiking"
+          action: "Проверьте доступность vision-модели, число обработанных изображений и расход на резерв."
+          summary: "Участились переключения vision-заданий с OpenRouter на резерв"
           description: "OpenRouter vision fallbacks from {{ $labels.service }} to {{ $labels.to_provider }} (reason={{ $labels.reason }}) increased by {{ $value }} in 15 minutes. Vision cost and latency are likely rising."
 
       - alert: FrontierOpenRouterTextFallbackBurst
-        expr: sum by (service, task, to_provider, reason) (increase(frontier_llm_fallbacks_total{service="worker",from_provider="openrouter"}[15m])) >= 5
+        expr: sum by (service, task, to_provider, reason) (increase(frontier_llm_fallbacks_total{service="worker",from_provider="openrouter",task!="vision"}[15m])) >= 5
         for: 10m
         labels:
           severity: warning
           service: worker
           notify: ntfy
         annotations:
-          summary: "OpenRouter text fallback traffic is spiking"
+          action: "Проверьте доступность выбранной текстовой модели и долю завершённых заданий на резерве."
+          summary: "Участились переключения текстовых заданий с OpenRouter на резерв"
           description: "OpenRouter text fallbacks for {{ $labels.service }}/{{ $labels.task }} to {{ $labels.to_provider }} (reason={{ $labels.reason }}) increased by {{ $value }} in 15 minutes. The text chain is bypassing OR more often than expected."
 
       - alert: FrontierOpenRouterFinopsDrift
@@ -771,6 +837,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "Проверьте число работающих consumers и растёт ли очередь. Откройте журнал worker за время остановки."
           summary: "Redis stream lag is critically high"
           description: "{{ $labels.stream }}/{{ $labels.group }} lag is {{ $value }} for more than 10 minutes. New events are not being processed in time."
 
@@ -785,14 +852,29 @@ groups:
           description: "{{ $labels.stream }}/{{ $labels.group }} pending is {{ $value }}. Check consumer crashes, XAUTOCLAIM reclaim, and DLQ."
 
       - alert: FrontierRedisStreamOldestPendingTooOld
-        expr: frontier_redis_stream_oldest_pending_age_seconds{service="admin"} > 1800
+        expr: frontier_redis_stream_max_pending_idle_seconds{service="admin"} > 1800
         for: 15m
         labels:
           severity: warning
           service: admin
         annotations:
-          summary: "Oldest pending Redis stream message is too old"
-          description: "{{ $labels.stream }}/{{ $labels.group }} has a pending message older than {{ $value }} seconds."
+          action: "Проверьте старейший pending в указанной группе Redis и журнал его consumer."
+          summary: "В {{ $labels.stream }}/{{ $labels.group }} задание ждёт подтверждения {{ $value | humanizeDuration }}"
+          description: "С последней выдачи или перехвата задания прошло {{ $value | humanizeDuration }}."
+
+      - alert: FrontierRedisStreamBacklogAgeHigh
+        expr: >-
+          (frontier_redis_stream_oldest_pending_age_seconds{service="admin"} > 1800)
+          and (frontier_redis_stream_lag{service="admin"} > 0)
+          unless (frontier_redis_stream_max_pending_idle_seconds{service="admin"} > 1800)
+        for: 15m
+        labels:
+          severity: warning
+          service: admin
+        annotations:
+          summary: "В {{ $labels.stream }}/{{ $labels.group }} есть очередь, возраст задания {{ $value | humanizeDuration }}"
+          description: "Время с публикации включает ожидание до выдачи обработчику."
+          action: "Сравните lag, скорость поступления и обработки, проверьте доступность внешних сервисов."
 
       - alert: FrontierAdminSchedulerNotRunning
         expr: frontier_admin_scheduler_running{service="admin"} == 0
@@ -802,6 +884,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "На CT109 проверьте здоровье admin и ошибки запуска scheduler в журнале admin."
           summary: "Admin scheduler is not running"
           description: "Scheduled maintenance jobs in admin are stopped. Cron-based source scoring, signal analysis, and balance refresh are not executing."
 
@@ -882,6 +965,7 @@ groups:
           service: host
           notify: ntfy
         annotations:
+          action: "На CT109 проверьте свободное место и определите самый быстрорастущий каталог. Проверьте работу резервного копирования."
           summary: "Host root filesystem free space is below 7%"
           description: "Root filesystem on the Docker host has only {{ $value | humanizePercentage }} free. Expect Redis persistence, Docker exec healthchecks, and Postgres writes to fail."
 
@@ -893,6 +977,7 @@ groups:
           service: '{{ $labels.job }}'
           notify: ntfy
         annotations:
+          action: "На CT109 проверьте состояние указанного сервиса в Docker Compose и его последние ошибки."
           summary: "Core Frontier service is down"
           description: "{{ $labels.job }} on {{ $labels.instance }} has been unreachable from Prometheus for more than 5 minutes."
 
@@ -936,6 +1021,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "На CT109 проверьте контейнер admin, его журнал и ответ /api/health."
           summary: "Admin is down — весь ночной планировщик RSI стоит"
           description: "admin недоступен для Prometheus >5м. Все ночные джобы (clustering, retro-review, novelty-judge, relevance-audit, graph-maintenance, entity-resolution) могут НЕ выполняться. Две основные причины: (1) крэш-луп из-за нехватки worker-зависимости в admin-образе — проверь docker inspect admin (RestartCount>0) и логи; (2) блокировка event-loop тяжёлой CPU-джобой (signal_analysis/semantic_clustering) — RestartCount=0, ищи пробел в логах вокруг окна. Тяжёлые джобы вынесены в субпроцессы (scheduler._run_job_subprocess), поэтому (2) не должно повторяться."
 
@@ -995,6 +1081,7 @@ groups:
           notify: ntfy
           tier: high_volume
         annotations:
+          action: "Проверьте последний успешный сбор в указанном workspace и ошибки ingest."
           summary: "Полная тишина данных в {{ $labels.workspace }}"
           description: "Свежайшему посту в {{ $labels.workspace }} уже {{ $value | humanizeDuration }} (>12ч). Пайплайн приёма данных, вероятно, полностью стоит. Немедленно проверь ingest, worker и запись в posts."
 
@@ -1019,6 +1106,7 @@ groups:
           notify: ntfy
           tier: low_volume
         annotations:
+          action: "Проверьте последний успешный сбор в указанном workspace и ошибки ingest."
           summary: "Полная тишина данных в {{ $labels.workspace }} (низкообъёмный)"
           description: "Свежайшему посту в {{ $labels.workspace }} уже {{ $value | humanizeDuration }} (>36ч, порог низкообъёмного workspace). Пайплайн приёма данных, вероятно, стоит. Проверь ingest, worker и запись в posts."
 
@@ -1032,6 +1120,18 @@ groups:
   # scripts/export-analysis-freshness.sh в node_exporter textfile collector.
   - name: frontier_analysis_freshness
     rules:
+      - alert: FrontierClaimDiscoveryFailed
+        expr: frontier_claim_discovery_failed == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: admin
+          notify: ntfy
+        annotations:
+          summary: "Не завершилась проверка новых тезисов"
+          description: "Сервис frontier-claim-discovery остаётся в состоянии failed более 15 минут."
+          action: "Проверьте журнал systemd и ошибки последнего отчёта. Перед повтором сверьте исходы платных запросов."
+
       # Штатно полный пересчёт идёт ночью (cron 03:35), т.е. возраст до ~24ч —
       # норма. 48ч = пропущено два ночных прогона подряд.
       #
@@ -1063,6 +1163,7 @@ groups:
           service: admin
           notify: ntfy
         annotations:
+          action: "Проверьте последний запуск расчёта указанной таблицы и журнал scheduler для этого workspace."
           summary: "Аналитика {{ $labels.table }} стоит четвёртые сутки ({{ $labels.workspace }})"
           description: "Последняя запись в {{ $labels.table }} для {{ $labels.workspace }} была {{ $value | humanizeDuration }} назад (>96ч). MCP отдаёт клиентам устаревшие кластеры и сигналы без признака устаревания. Проверь миграции БД (расхождение схемы с кодом — известная причина), OOM субпроцессов admin и логи postgres."
 
@@ -1236,6 +1337,7 @@ groups:
           service: backup
           notify: ntfy
         annotations:
+          action: "Проверьте backups/backup.log и дату последней успешной копии в хранилище."
           summary: "Успешного бэкапа не было больше полутора суток"
           description: "frontier_backup_last_success_timestamp_seconds старше 36ч (или серии нет вовсе). Крон стоит на 03:30 ежедневно, значит пропущен минимум один прогон. Смотри хвост backups/backup.log: чаще всего это переполнение квоты S3 либо недоступность эндпоинта. Проверить целостность того, что есть: bash scripts/restore-stack.sh verify"
 
@@ -1370,6 +1472,7 @@ groups:
           service: backup
           notify: ntfy
         annotations:
+          action: "Проверьте свободную квоту бакета и доставку последнего бэкапа до удаления старых копий."
           summary: "Ночной пик занятости бакета подошёл к квоте"
           description: "Пик за сутки {{ $value | humanizePercentage }} квоты. Отказ наступит в момент ночной заливки, когда прочее + вчерашний + сегодняшний комплект перерастут квоту, — запас до 100% и есть оставшееся время. Разбор наполнения: docker run --rm --env-file .env <worker-образ> python /scripts/s3_bucket_usage.py. Уменьшить комплект: снимать снапшот dense_2560 реже ежедневного (он 55% веса) либо поднять квоту бакета. Результат проверять только через S3_POLL_MIN_INTERVAL=0 bash scripts/export-backup-metrics.sh — иначе 6-часовой кэш покажет старое число."
 
@@ -1608,6 +1711,7 @@ groups:
           ) > 0.3
           and on(source_id) frontier_source_dateless_ratio{window="7d"} > 0.5
           and on(source_id) frontier_source_posts_in_window{window="7d"} >= 10
+          unless on(source_id) frontier_source_posts_in_window{window="7d",date_policy="undated_reference"}
         # Экспортёр ходит раз в 10 минут, значение между прогонами константно.
         # Дебаунс нужен не от дребезга, а от одиночного прогона на границе суток.
         for: 2h
@@ -1616,5 +1720,6 @@ groups:
           service: ingest
           notify: ntfy
         annotations:
+          action: "Сверьте дату в исходном документе с published_at. При расхождении проверьте парсер указанного источника."
           summary: "Источник {{ $labels.source_id }} перестал отдавать дату публикации"
           description: "За последние 7 суток доля постов без published_at у {{ $labels.source_id }} ({{ $labels.workspace }}, тип {{ $labels.source_type }}) выше половины, и это скачок на {{ $value | humanizePercentage }} против всей предыдущей истории источника. Такие посты сохраняются и находятся поиском, но выборка кластеризации требует published_at IS NOT NULL — значит весь этот материал не попадёт ни в кластеры, ни в тренды. Проверь date_selector источника в config/sources.yml (перевёрстка сайта ломает селектор молча) либо переведи источник на RSS, как сделано с auto_web_ieee_spectrum_autonomous 16.08.2026."

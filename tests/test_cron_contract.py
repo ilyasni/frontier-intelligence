@@ -138,10 +138,8 @@ def fire_minutes_of_day(cron: str) -> tuple[int, ...]:
     if len(parts) != 5:
         raise CronNotExpressible(f"expected 5 cron fields, got {len(parts)}: {cron!r}")
     minute, hour, day_of_month, month, day_of_week = parts
-    if (day_of_month, month, day_of_week) != ("*", "*", "*"):
-        # Все 168 записей суточные. Появится недельная/месячная — модель суток
-        # для неё неверна, и это должно быть видно, а не «примерно посчитано».
-        raise CronNotExpressible(f"model covers daily crons only: {cron!r}")
+    if (day_of_month, month) != ("*", "*") or day_of_week not in {"*", *"0123456"}:
+        raise CronNotExpressible(f"expected daily or single-weekday schedule: {cron!r}")
     return tuple(
         h * 60 + m
         for h in _expand_field(hour, 0, 23)
@@ -151,16 +149,17 @@ def fire_minutes_of_day(cron: str) -> tuple[int, ...]:
 
 @lru_cache(maxsize=512)
 def observable_intervals(cron: str) -> frozenset[int]:
-    """Все зазоры между соседними срабатываниями (по кругу суток), в минутах.
+    """Все зазоры между соседними срабатываниями за сутки или неделю.
 
     Ровно множество значений, которые может вернуть cron_to_minutes: какое именно —
     решает datetime.now() в момент старта ingest. Один элемент — детерминированно,
     больше одного — частота опроса плавает от рестарта к рестарту.
     """
     fires = sorted(fire_minutes_of_day(cron))
+    period = MINUTES_PER_DAY if cron.split()[4] == "*" else 7 * MINUTES_PER_DAY
     count = len(fires)
     return frozenset(
-        ((fires[(i + 1) % count] - fires[i]) % MINUTES_PER_DAY) or MINUTES_PER_DAY
+        ((fires[(i + 1) % count] - fires[i]) % period) or period
         for i in range(count)
     )
 
@@ -175,7 +174,13 @@ def interval_from_base(cron: str, base_hour: int, base_minute: int) -> int:
     base = base_hour * 60 + base_minute
     first = bisect_right(fires, base) % len(fires)
     second = (first + 1) % len(fires)
-    return ((fires[second] - fires[first]) % MINUTES_PER_DAY) or MINUTES_PER_DAY
+    period = MINUTES_PER_DAY if cron.split()[4] == "*" else 7 * MINUTES_PER_DAY
+    return ((fires[second] - fires[first]) % period) or period
+
+
+def test_weekly_source_includes_the_gap_to_next_week() -> None:
+    assert observable_intervals("17 4 * * 0") == {10080}
+    assert observable_intervals("17 4,5 * * 0") == {60, 10020}
 
 
 def declared_minute_step(cron: str) -> int | None:

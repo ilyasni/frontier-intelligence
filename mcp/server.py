@@ -34,6 +34,8 @@ from mcp.tools.graph import router as graph_router
 from mcp.tools.frontier_brief import router as brief_router
 from mcp.tools.ingest_url import router as ingest_router
 from mcp.tools.observability import router as observability_router
+from mcp.tools.display_dashboard import router as display_dashboard_router
+from mcp.tools.display_feed import router as display_feed_router
 from mcp.tools.threshold_proposals import router as threshold_proposals_router
 from mcp.tools.graph_health import router as graph_health_router
 from mcp.tools.editorial import router as editorial_router
@@ -60,6 +62,8 @@ app.include_router(graph_router, prefix="/tools/get_concept_graph", tags=["graph
 app.include_router(brief_router, prefix="/tools/get_frontier_brief", tags=["brief"])
 app.include_router(ingest_router, prefix="/tools/ingest_url", tags=["ingest"])
 app.include_router(observability_router, prefix="/tools", tags=["observability"])
+app.include_router(display_dashboard_router, prefix="/tools", tags=["observability"])
+app.include_router(display_feed_router, prefix="/tools", tags=["observability"])
 app.include_router(threshold_proposals_router, prefix="/tools", tags=["rsi"])
 app.include_router(graph_health_router, prefix="/tools", tags=["rsi"])
 app.include_router(editorial_router, prefix="/tools", tags=["editorial"])
@@ -219,6 +223,34 @@ async def list_tools():
                     "properties": {
                         "workspace": {"type": "string", "description": "Optional workspace ID filter"},
                         "recent_limit": {"type": "integer", "description": "Max recent posts to return (default: 20)"},
+                    },
+                },
+            },
+            {
+                "name": "get_display_dashboard",
+                "description": "Bounded Tab5 calendar of first detected trends and live enrichment status.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "enum": [28]},
+                        "workspaces": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["design", "ai_trends", "auto_hmi"]},
+                            "minItems": 1,
+                            "maxItems": 3,
+                        },
+                    },
+                },
+            },
+            {
+                "name": "get_display_feed",
+                "description": "Paginated active signal cards for the Tab5 display.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspaces": {"type": "array", "items": {"type": "string", "enum": ["design", "ai_trends", "auto_hmi"]}, "minItems": 1, "maxItems": 3},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "offset": {"type": "integer", "minimum": 0},
                     },
                 },
             },

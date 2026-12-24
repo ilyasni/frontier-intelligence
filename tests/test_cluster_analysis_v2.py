@@ -72,6 +72,7 @@ def test_semantic_identity_reuses_existing_cluster_on_doc_overlap() -> None:
         [
             {
                 "id": "semantic:existing",
+                "workspace_id": "disruption",
                 "cluster_key": "disruption:known",
                 "doc_ids": ["post-2", "post-9"],
                 "title": "Cluster title",

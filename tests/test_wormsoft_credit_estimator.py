@@ -40,6 +40,7 @@ def test_medium_estimate_separates_non_cached_cached_and_output_tokens() -> None
         ("wormsoft/code/high", WormsoftCreditRates(0.08, 3.0, 0.03)),
         ("wormsoft/vision/medium", WormsoftCreditRates(0.035, 1.1, 0.002)),
         ("deepseek-ai/deepseek-v4-pro", WormsoftCreditRates(1.2, 4.0, 0.45)),
+        ("google/gemma4:31b", WormsoftCreditRates(0.06, 0.2, 0.004)),
     ],
 )
 def test_default_requested_alias_rates(model: str, expected: WormsoftCreditRates) -> None:

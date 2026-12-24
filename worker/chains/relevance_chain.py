@@ -13,6 +13,7 @@ from pydantic.fields import FieldInfo
 from shared.config import get_settings
 from shared.metrics import note_llm_fallback
 from worker.gigachat_client import GigaChatClient, GigaChatResponse, GigaChatUsage
+from shared.wormsoft_http import CapacityWait
 from worker.llm_json import parse_llm_json_object
 
 logger = logging.getLogger(__name__)
@@ -303,6 +304,8 @@ class RelevanceChain:
                     budget_truncated=budgeted.truncated,
                 ),
             }
+        except CapacityWait:
+            raise
         except Exception as exc:
             snippet = (raw or "")[:800].replace("\n", " ")
             logger.info(
@@ -370,6 +373,8 @@ class RelevanceChain:
                     budget_truncated=budgeted.truncated,
                 ),
             }
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.warning("Relevance chain failed after escalation: %s", exc)
             return {

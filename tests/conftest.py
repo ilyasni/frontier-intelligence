@@ -89,5 +89,9 @@ for _name, _val in [
     sys.modules.setdefault(_name, _val)
 
 # ── simple MagicMock stubs (список — tests/stub_policy.py, тест test_global_mock_policy) ──
+# Запуск с явно заданной тестовой БД обязан использовать настоящий драйвер.
+if os.getenv("WORMSOFT_LEDGER_TEST_DATABASE_URL"):
+    import asyncpg  # noqa: F401
+
 for _mod in GLOBAL_MAGICMOCK_STUB_MODULES:
     sys.modules.setdefault(_mod, MagicMock())

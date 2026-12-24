@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from shared.llm_control_plane import ERROR_THROTTLED_LOCAL
-from worker.wormsoft_client import WormsoftTextClient
+from worker.wormsoft_client import WormsoftTextClient, WormsoftTextError
 
 
 class _FakeAsyncClient:
@@ -29,6 +29,25 @@ class _GuardAlwaysBlocked:
 
     async def close(self) -> None:
         return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['_chat_with_retry', '_vision_with_retry'])
+async def test_runtime_accounting_never_retries_unknown_paid_attempt(monkeypatch, method):
+    client = object.__new__(WormsoftTextClient)
+    client._settings = SimpleNamespace(wormsoft_runtime_profile_enabled=True, wormsoft_max_retries=2)
+    client._guard = _GuardAlwaysBlocked()
+    calls = []
+    async def timeout(**kwargs):
+        calls.append(kwargs)
+        raise WormsoftTextError('unknown upstream outcome', retryable=True)
+    client._chat_once = timeout
+    client._vision_once = timeout
+    kwargs = {'model': 'test', 'max_tokens': 10}
+    kwargs.update({'system': 's', 'user': 'u'} if method == '_chat_with_retry' else {'prompt': 'p', 'image_bytes': b'img'})
+    with pytest.raises(WormsoftTextError, match='unknown upstream outcome'):
+        await getattr(client, method)(**kwargs)
+    assert len(calls) == 1
 
 
 def test_wormsoft_client_uses_dedicated_pacing_settings(monkeypatch) -> None:

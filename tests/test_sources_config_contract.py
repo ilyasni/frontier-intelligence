@@ -114,13 +114,12 @@ AUTO_BATCH_EXPECTED_ENABLED: dict[str, bool] = {
     "auto_rss_insideevs_ux": False,
     "auto_web_ieee_spectrum_autonomous": True,
     "auto_web_automotiveworld_sdv": True,
-    # Telegram придержан: у этих пяти НЕТ блока filters, и весь поток канала
-    # уходил бы в LLM целиком. Включать только вместе с фильтрами.
-    "auto_tg_ru_atom": False,
-    "auto_tg_ru_rusautomobile": False,
-    "auto_tg_ru_avtovoz": False,
-    "auto_tg_ru_atelega": False,
-    "auto_tg_ru_mashinatory": False,
+    # Сверено с включённым батчем auto_hmi и рабочим конфигом.
+    "auto_tg_ru_atom": True,
+    "auto_tg_ru_rusautomobile": True,
+    "auto_tg_ru_avtovoz": True,
+    "auto_tg_ru_atelega": True,
+    "auto_tg_ru_mashinatory": True,
 }
 
 # Остальные пять батчей (задача 48). Реестр расширен 05.08.2026: до этого он

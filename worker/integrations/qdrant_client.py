@@ -12,6 +12,7 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    FilterSelector,
     Fusion,
     FusionQuery,
     HnswConfigDiff,
@@ -628,7 +629,35 @@ class QdrantFrontierClient:
         )
         return len(points)
 
-    async def fetch_documents(self, doc_ids: list[str]) -> list[dict[str, Any]]:
+    async def delete_trend_clusters(
+        self, *, workspace_id: str, cluster_ids: list[str]
+    ) -> None:
+        """Remove withdrawn trends from this workspace's active collection."""
+        if not workspace_id or not workspace_id.strip():
+            raise ValueError("workspace_id is required")
+        ids = list(dict.fromkeys(str(value).strip() for value in cluster_ids if str(value).strip()))
+        if not ids:
+            return
+        await self._ensure_trends_runtime_ready()
+        for start in range(0, len(ids), 256):
+            await self.client.delete(
+                collection_name=self.trends_collection,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id)),
+                            FieldCondition(
+                                key="cluster_id", match=MatchAny(any=ids[start : start + 256])
+                            ),
+                        ]
+                    )
+                ),
+                wait=True,
+            )
+
+    async def fetch_documents(
+        self, doc_ids: list[str], *, workspace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return vectors and payloads for a batch of doc_ids (order not preserved).
 
         Retrieval is chunked at _FETCH_DOCUMENTS_CHUNK so a large doc_id list cannot
@@ -641,12 +670,23 @@ class QdrantFrontierClient:
         documents = []
         for start in range(0, len(doc_ids), _FETCH_DOCUMENTS_CHUNK):
             chunk = doc_ids[start : start + _FETCH_DOCUMENTS_CHUNK]
-            records = await self.client.retrieve(
-                collection_name=self.collection,
-                ids=[str(uuid.uuid5(uuid.NAMESPACE_URL, doc_id)) for doc_id in chunk],
-                with_payload=True,
-                with_vectors=True,
-            )
+            ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, doc_id)) for doc_id in chunk]
+            if workspace_id is not None:
+                from qdrant_client.models import HasIdCondition
+                if not workspace_id.strip():
+                    raise ValueError("workspace_id is required")
+                records, _ = await self.client.scroll(
+                    collection_name=self.collection,
+                    scroll_filter=Filter(must=[
+                        FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id)),
+                        HasIdCondition(has_id=ids),
+                    ]),
+                    limit=len(ids), with_payload=True, with_vectors=True,
+                )
+            else:
+                records = await self.client.retrieve(
+                    collection_name=self.collection, ids=ids, with_payload=True, with_vectors=True,
+                )
             for record in records:
                 dense = None
                 vectors = getattr(record, "vector", None)

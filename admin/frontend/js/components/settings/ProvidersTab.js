@@ -10,6 +10,7 @@ export default {
   data() {
     return {
       s: {}, // { key: {data, loading, error} } — состояние по секциям
+      planId: '', planRpm: 60, planSaving: false, planError: '',
     };
   },
   computed: {
@@ -20,6 +21,7 @@ export default {
     events() { return this.get('events'); },
     wormLimits() { return this.get('wormLimits'); },
     wormModels() { return this.get('wormModels'); },
+    wormPlan() { return this.get('wormPlan'); },
     orKey() { return this.get('orKey'); },
     orCatalog() { return this.get('orCatalog'); },
     orHealth() { return this.get('orHealth'); },
@@ -42,6 +44,7 @@ export default {
       }
     },
     loadAll() {
+      this.loadPlan();
       this.section('providerState', '/api/settings/provider-state');
       this.section('budgetState', '/api/settings/budget-state');
       this.section('capability', '/api/settings/capability-matrix');
@@ -57,6 +60,23 @@ export default {
       this.section('weekly', '/api/settings/gigachat-weekly-report');
     },
     // ---- derived helpers ----
+    async loadPlan() {
+      await this.section('wormPlan', '/api/settings/providers/wormsoft/plan');
+      const p = this.wormPlan.data?.profile;
+      if (p) { this.planId = p.plan_id; this.planRpm = p.requests_per_minute; }
+    },
+    async savePlan() {
+      this.planSaving = true; this.planError = '';
+      try {
+        await api.post('/api/settings/providers/wormsoft/plan', {
+          plan_id: this.planId, requests_per_minute: Number(this.planRpm),
+          expected_revision: this.wormPlan.data?.profile?.revision || null,
+        });
+        await this.loadPlan();
+        await this.section('budgetState', '/api/settings/budget-state');
+      } catch (e) { this.planError = e.message; }
+      finally { this.planSaving = false; }
+    },
     providerRows() { return (this.providerState.data && this.providerState.data.providers) || []; },
     nonReady() { return this.providerRows().filter((p) => !p.ready).length; },
     budgetRows() { return (this.budgetState.data && this.budgetState.data.budgets) || []; },
@@ -312,6 +332,30 @@ export default {
     </SettingCard>
 
     <div class="grid grid--2">
+      <SettingCard title="Активный тариф Wormsoft" :loading="wormPlan.loading" :error="wormPlan.error" @retry="loadPlan()">
+        <div class="stack" style="gap:var(--sp-3)">
+          <p>Выберите купленный тариф. Лимиты применяются к новым запросам всех сервисов; история расхода сохраняется.</p>
+          <label>Тариф
+            <select class="input" v-model="planId" :disabled="planSaving">
+              <option value="" disabled>Выберите тариф</option>
+              <option v-for="p in (wormLimits.data?.plans || [])" :key="p.id" :value="p.id">{{ p.id === 'simple' ? 'Стандарт' : p.id }} — {{ p.amount }} кредитов / {{ p.window_hours }} ч · {{ p.price }} ₽ / {{ p.period_days }} дн.</option>
+            </select>
+          </label>
+          <label>Запросов в минуту (из условий вашего тарифа)
+            <input class="input" type="number" min="1" max="10000" v-model="planRpm" :disabled="planSaving">
+          </label>
+          <button class="btn" @click="savePlan()" :disabled="planSaving || !planId || !wormPlan.data?.enabled">{{ planSaving ? 'Сохраняем…' : 'Применить тариф' }}</button>
+          <p v-if="planError" role="alert">{{ planError }}</p>
+          <template v-if="wormPlan.data?.profile">
+            <p>Действует: {{ wormPlan.data.profile.credit_limit }} кредитов / {{ wormPlan.data.profile.window_seconds / 3600 }} ч; {{ wormPlan.data.profile.requests_per_minute }} запросов/мин; {{ wormPlan.data.profile.price_rub }} ₽.</p>
+            <p>Локальный расход: {{ wormPlan.data.usage ?? 'недоступен' }} кредитов. Другие приложения аккаунта сюда не входят.</p>
+            <p v-if="wormPlan.data.error" role="alert">{{ wormPlan.data.error }}</p>
+            <p v-else-if="wormPlan.data.history && !wormPlan.data.history.complete" role="alert">История окна неполна. Запросы Wormsoft ограничены до {{ new Date(wormPlan.data.history.complete_at * 1000).toLocaleString() }}.</p>
+            <p>Цены моделей обновлены: {{ wormPlan.data.pricing_fetched_at ? new Date(wormPlan.data.pricing_fetched_at * 1000).toLocaleString() : 'нет данных' }}.</p>
+            <button class="btn" @click="loadPlan()">Обновить расход</button>
+          </template>
+        </div>
+      </SettingCard>
       <!-- Wormsoft limits -->
       <SettingCard title="Wormsoft: лимиты и цены"
         desc="Окна подписки Wormsoft и цены на маршрутизируемые модели."

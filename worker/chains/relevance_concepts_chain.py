@@ -11,6 +11,7 @@ from shared.metrics import note_llm_fallback
 from worker.chains.concept_chain import ConceptChain
 from worker.chains.relevance_chain import normalize_relevance_category
 from worker.gigachat_client import GigaChatClient
+from shared.wormsoft_http import CapacityWait
 from worker.llm_json import parse_llm_json_object
 
 logger = logging.getLogger(__name__)
@@ -151,6 +152,8 @@ class RelevanceConceptsChain:
             ):
                 raise ValueError("empty_concepts_in_relevant_candidate")
             return rel, concepts
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.info("Relevance+Concepts joint chain primary attempt failed, escalating: %s", exc)
             if not self._setting_bool("gigachat_escalation_enabled", True):
@@ -206,6 +209,8 @@ class RelevanceConceptsChain:
                 "error": "",
             }
             return rel, concepts
+        except CapacityWait:
+            raise
         except Exception as exc:
             logger.warning("Relevance+Concepts joint chain failed after escalation: %s", exc)
             self.last_meta = {

@@ -31,6 +31,11 @@ class GigaChatResponse:
     usage: GigaChatUsage = field(default_factory=GigaChatUsage)
     parsed: dict[str, Any] | None = None
     fallback_reason: str = ""
+    finish_reason: str | None = None
+    wormsoft_credit_cost: float | None = None
+    wormsoft_accounting_id: str = ""
+    wormsoft_accounting_managed: bool = False
+    wormsoft_credit_components: dict[str, float] = field(default_factory=dict)
 
     @property
     def actual_model(self) -> str:

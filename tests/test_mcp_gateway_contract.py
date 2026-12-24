@@ -94,7 +94,7 @@ def _rest_tool_names() -> set[str]:
 
 
 def _gateway_tool_names() -> set[str]:
-    """Имена инструментов шлюза: @mcp.tool(...) над async def."""
+    """Прямые регистрации и обёртки, передающие функцию в FastMCP."""
     tree = ast.parse(GATEWAY.read_text(encoding="utf-8"), filename=str(GATEWAY))
     names: set[str] = set()
     for node in ast.walk(tree):
@@ -102,7 +102,9 @@ def _gateway_tool_names() -> set[str]:
             continue
         for call in _decorator_calls(node):
             func = call.func
-            if (
+            if isinstance(func, ast.Name) and func.id == "_guarded_tool":
+                names.add(node.name)
+            elif (
                 isinstance(func, ast.Attribute)
                 and func.attr == "tool"
                 and isinstance(func.value, ast.Name)
