@@ -288,6 +288,9 @@ def test_wormsoft_credit_utilization_alerts_use_fresh_account_window() -> None:
 
     for rule in (high, critical):
         expr = str(rule.get("expr") or "")
+        assert "frontier_wormsoft_account_utilization_ratio" in expr
+        assert "frontier_wormsoft_account_reset_timestamp_seconds" in expr
+        assert "unless on () frontier_wormsoft_account_observed_timestamp_seconds" in expr
         assert "frontier_wormsoft_credit_utilization_ratio" in expr
         assert "frontier_wormsoft_credit_window_refresh_timestamp_seconds" in expr
         assert "execution_role" not in expr
