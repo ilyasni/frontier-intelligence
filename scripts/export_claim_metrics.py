@@ -12,10 +12,15 @@ else:
 
 
 def export(latest_path: Path, output: Path, token: str):
-    if not latest_path.is_file():
+    if not token:
         return False
-    latest = json.loads(latest_path.read_bytes())
-    if not token or latest.get('metrics_run_id') != token or latest.get('apply') is not True:
+    for path in (latest_path, latest_path.with_name('latest-attempt.json')):
+        if not path.is_file():
+            continue
+        latest = json.loads(path.read_bytes())
+        if latest.get('metrics_run_id') == token and latest.get('apply') is True:
+            break
+    else:
         return False
     requests = latest_path.parent / 'requests'
     states = dict(waiting=0, completed=0, recovered=0, unresolved=0)
@@ -32,7 +37,8 @@ def export(latest_path: Path, output: Path, token: str):
             states['unresolved'] += 1
     gauges = dict(blocked_requests=latest['blocked_requests'],
                   blocked_candidates=latest['blocked_candidates'],
-                  deferred_candidates=latest['deferred'], analysis_errors=latest['errors'])
+                  deferred_candidates=latest['deferred'], analysis_errors=latest['errors'],
+                  attempt_incomplete=int(latest.get('attempt_incomplete', False)))
     output.mkdir(parents=True, exist_ok=True)
     prefix = 'frontier_claim_discovery_'
     with tempfile.NamedTemporaryFile(mode='w', dir=output, delete=False) as f:
@@ -49,4 +55,4 @@ def export(latest_path: Path, output: Path, token: str):
 
 if __name__ == '__main__':
     if not export(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]):
-        sys.exit('Нет отчёта текущего запуска Claim Discovery. Сохранены предыдущие метрики.')
+        sys.exit('Нет снимка текущего запуска Claim Discovery. Сохранены предыдущие метрики.')

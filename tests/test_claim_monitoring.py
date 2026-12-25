@@ -40,7 +40,7 @@ def test_host_exporter_detects_claim_failure_without_breaking_other_metrics(tmp_
 @pytest.mark.skipif(os.name != "posix", reason="Linux host exporter")
 @pytest.mark.parametrize("status,fresh,lifecycle", [
     (0, True, False), (1, True, False), (2, True, False), (1, False, False),
-    (1, True, True), (125, False, False),
+    (1, True, True), (125, False, False), (137, True, False),
 ])
 def test_wrapper_exports_only_its_own_report_and_preserves_exit_code(tmp_path, status, fresh, lifecycle):
     root = Path(__file__).resolve().parents[1]
@@ -67,9 +67,11 @@ if 'config' in sys.argv:
     sys.exit(0)
 if os.environ['FRESH'] == 'True' and '--lifecycle-only' not in sys.argv:
     token = sys.argv[sys.argv.index('--metrics-run-id') + 1] if '--metrics-run-id' in sys.argv else ''
-    with open('state/latest.json', 'w') as stream:
+    killed = os.environ['STATUS'] == '137'
+    with open('state/latest-attempt.json' if killed else 'state/latest.json', 'w') as stream:
         json.dump(dict(metrics_run_id=token, apply=True, blocked_requests=1, blocked_candidates=2,
-                       deferred=4, completed=5, errors=int(os.environ['STATUS']=='1')), stream)
+                       deferred=4, completed=5, errors=int(os.environ['STATUS']=='1'),
+                       attempt_incomplete=killed), stream)
 sys.exit(int(os.environ['STATUS']))
 """)
     docker.chmod(0o755)
@@ -82,5 +84,7 @@ sys.exit(int(os.environ['STATUS']))
     if fresh and not lifecycle:
         assert "frontier_claim_discovery_deferred_candidates 4\n" in data
         assert f"frontier_claim_discovery_analysis_errors {int(status == 1)}\n" in data
+        if status == 137:
+            assert 'frontier_claim_discovery_attempt_incomplete 1\n' in data
     else:
         assert data == "unchanged"
