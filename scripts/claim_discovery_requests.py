@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from scripts.claim_length_recovery import read_recovery
 from scripts.shadow_claim_evidence import RecordedClient, digest, save
 from shared.wormsoft_http import CapacityWait
-from worker.services.claim_evidence import EXTRACT, MAX_BATCH_DOCUMENTS, RESEARCH_EXTRACT
+from worker.services.claim_evidence import EXTRACT, MAX_BATCH_DOCUMENTS, MAX_CHUNK_CHARS, RESEARCH_EXTRACT
 from worker.services.claim_grouping import RESEARCH_GROUP
 from worker.services.design_practice import _strict_json_object
 
@@ -72,7 +72,13 @@ class DiscoveryClient(RecordedClient):
         self.cache_only = False
         self.expanded = False
         self.authorized_keys = set()
-        self.split_budget = None
+        # Один лимит на кандидата, включая несколько пакетов и вложенные части.
+        self.split_budget = 2
+        self.split_deadline = None
+
+    def _recorded(self, args):
+        name = digest({'route': self.route, 'request': args}) + '.json'
+        return (self.directory / name).exists() or (self.directory / 'retry_once' / name).exists()
 
     def _fresh_request(self, kwargs):
         # Сначала учитываем старый ключ, в том числе inflight и retry_once.
@@ -80,11 +86,7 @@ class DiscoveryClient(RecordedClient):
         if kwargs['system'] not in (RESEARCH_GROUP, EXTRACT, RESEARCH_EXTRACT):
             return kwargs
 
-        def recorded(args):
-            name = digest({'route': self.route, 'request': args}) + '.json'
-            return (self.directory / name).exists() or (self.directory / 'retry_once' / name).exists()
-
-        if recorded(kwargs):
+        if self._recorded(kwargs):
             return kwargs
         if kwargs['system'] == RESEARCH_GROUP:
             return {**kwargs, 'system': SCOPED_GROUP}
@@ -92,7 +94,7 @@ class DiscoveryClient(RecordedClient):
             kwargs = {**kwargs, 'max_tokens': EXTRACTION_LIMIT}
             # В предыдущей версии одиночные документы сразу получали 8192.
             # Обязательно учитываем и эти чеки, включая обрывы и inflight.
-            if recorded(kwargs):
+            if self._recorded(kwargs):
                 return kwargs
         if kwargs['system'] == EXTRACT:
             return {**kwargs, 'system': CHANGE_EXTRACT}
@@ -118,11 +120,11 @@ class DiscoveryClient(RecordedClient):
         if self.cache_only:
             self._block('missing_receipt', key)
             raise RuntimeError('missing_receipt')
-        if not self.available or (self.split_budget is not None and (
+        if not self.available or (self.split_deadline is not None and (
                 self.split_budget <= 0 or asyncio.get_running_loop().time() >= self.split_deadline)):
             self._block('batch_limit', key)
             raise RuntimeError('batch_limit')
-        if self.split_budget is not None:
+        if self.split_deadline is not None:
             self.split_budget -= 1
         self.attempted = True
         try:
@@ -182,6 +184,27 @@ class DiscoveryClient(RecordedClient):
         result = await super().chat(**larger)
         return larger, result
 
+    def _oversized(self, kwargs):
+        # Старый EXTRACT уже проверен в _fresh_request. Сначала читаем любой
+        # чек компактного пакета, в том числе inflight и разрешённые повторы.
+        if kwargs['system'] != CHANGE_EXTRACT or kwargs['max_tokens'] != 4000:
+            return False
+        docs = json.loads(kwargs['user'])['documents']
+        return (2 <= len(docs) <= MAX_BATCH_DOCUMENTS
+                and sum(len(d.get('content') or '') for d in docs) > MAX_CHUNK_CHARS
+                and not self._recorded(kwargs))
+
+    async def _split_result(self, kwargs, started):
+        # Границы половин совпадают с прежним восстановлением после length.
+        # Читаем готовые части даже после исчерпания квоты. Если очередная
+        # часть отложена, частичный ответ не попадёт в анализатор.
+        self.split_deadline = started + 30
+        try:
+            observations = await self._split_extraction(kwargs, json.loads(kwargs['user']))
+        finally:
+            self.split_deadline = None
+        return SimpleNamespace(finish_reason='stop', content=json.dumps({'observations': observations}))
+
     async def _split_extraction(self, kwargs, payload):
         docs = payload['documents']
         mid = len(docs) // 2
@@ -191,6 +214,9 @@ class DiscoveryClient(RecordedClient):
             user = json.dumps(subset, ensure_ascii=False, sort_keys=True)
             # У части может быть собственная история со старой инструкцией.
             args = self._fresh_request({**kwargs, 'user': user, 'system': EXTRACT})
+            if self._oversized(args):
+                observations.extend(await self._split_extraction(kwargs, subset))
+                continue
             part = await super().chat(**args)
             if part.finish_reason == 'length':
                 if args['max_tokens'] >= EXTRACTION_LIMIT:
@@ -212,6 +238,8 @@ class DiscoveryClient(RecordedClient):
             raise RuntimeError('candidate_deferred')
         started = asyncio.get_running_loop().time()
         kwargs = self._fresh_request(kwargs)
+        if self._oversized(kwargs):
+            return await self._split_result(kwargs, started)
         result = await super().chat(**kwargs)
         if getattr(result, 'finish_reason', None) != 'length':
             return result
@@ -224,22 +252,20 @@ class DiscoveryClient(RecordedClient):
         larger, previous = await self._known_expansion(kwargs)
         if previous is not None and previous.finish_reason != 'length':
             return previous
-        if self.expanded:
-            self._truncated()
-        self.expanded = True
         if kwargs['system'] in (EXTRACT, CHANGE_EXTRACT):
             payload = json.loads(kwargs['user'])
             if 2 <= len(payload['documents']) <= MAX_BATCH_DOCUMENTS:
-                # Не начинаем очередной фрагмент, если с начала разбора
-                # пакета прошло больше 30 с. Журнал позволяет
-                # продолжить со следующего фрагмента в штатном запуске.
-                self.split_budget = 2
-                self.split_deadline = started + 30
-                try:
-                    observations = await self._split_extraction(kwargs, payload)
-                finally:
-                    self.split_budget = None
-                return SimpleNamespace(finish_reason='stop', content=json.dumps({'observations': observations}))
+                # Чтение уже собранного пакета не исчерпывает восстановление
+                # следующего. Новые отправки ограничены общим split_budget.
+                before = self.split_budget
+                result = await self._split_result(kwargs, started)
+                if self.split_budget < before:
+                    self.expanded = True
+                return result
+        if self.expanded:
+            self._truncated()
+        self.expanded = True
+        self.split_budget = 0
         if previous is None:
             result = await super().chat(**larger)
             if result.finish_reason != 'length':

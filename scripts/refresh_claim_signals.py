@@ -50,6 +50,13 @@ async def source_rows(session, ids, workspaces):
     """),{'workspaces':workspaces,'ids':ids})).mappings().all()]
 
 
+def publication_source_binding(rows):
+    # В научной публикации учитываются работы, авторы и даты. Пересчёт
+    # рейтинга источника не меняет доказательства. Все прочие поля, включая
+    # новые поля запроса, остаются под защитой проверки перед записью.
+    return digest([{k: v for k, v in row.items() if k != 'source_score'} for row in rows])
+
+
 async def owned_binding(session,workspaces):
     rows=[dict(r) for r in (await session.execute(text("""
         SELECT id,signal_stage,doc_ids,explainability,updated_at FROM emerging_signals
@@ -108,7 +115,8 @@ async def snapshot(workspaces,seeds=()):
             cfg={w:await sc._cluster_settings(session,w) for w in workspaces}
             owned=await owned_binding(session,workspaces)
         return {'asof':now.isoformat(),'candidates':candidates,'posts':[],
-            'source_binding':digest(rows),'source_ids':ids,'owned_binding':owned},posts,cfg
+            'source_binding':digest(rows),'publication_source_binding':publication_source_binding(rows),
+            'source_ids':ids,'owned_binding':owned},posts,cfg
     finally:
         await qdrant.close()
 
@@ -178,6 +186,30 @@ def publication_client(client, directory, route, max_new_candidates):
     return cls(client, directory, route)
 
 
+def blocked_request_count(blocked):
+    return len({b['request_key'] for b in blocked if b['reason'] != 'capacity'})
+
+
+def run_summary(report, run_dir, *, incomplete):
+    blocked = report['blocked']
+    return {
+        'run_id': report['run_id'], 'report': str(run_dir / 'report.json'),
+        'metrics_run_id': report['metrics_run_id'], 'apply': report['apply'],
+        'attempt_incomplete': incomplete, 'completed': len(report['results']),
+        'deferred': len(report['deferred']), 'blocked_candidates': len(blocked),
+        'blocked_requests': blocked_request_count(blocked),
+        'errors': len(report['errors']), 'published': len(report['published_ids']),
+        'pending_review': len(report['pending_review']),
+    }
+
+
+def checkpoint_attempt(state, report, run_dir):
+    # Отдельный компактный снимок переживает обрыв до commit. Последний
+    # завершённый отчёт и список публикаций не заменяем промежуточными.
+    if report['apply'] and report['metrics_run_id']:
+        save(state / 'latest-attempt.json', run_summary(report, run_dir, incomplete=True))
+
+
 async def locked_run(args):
     state=args.state_dir
     approved=reviewed_bindings(state/'reviewed-publications.json')
@@ -195,6 +227,7 @@ async def locked_run(args):
     candidates=snap['candidates']+cross['candidates']
     client=LLMRouterClient(redis=get_client(),service_name='worker')
     report={'run_id':run_id,'asof':snap['asof'],'apply':args.apply,'results':[],
+        'metrics_run_id':getattr(args, 'metrics_run_id', None),
         'total_candidates':len(candidates),'research_retrieval':cross['research_retrieval'],
         'deferred':[],'blocked':[],'errors':[],'published_ids':[],'pending_review':[]}
     if metadata.get('errors'):
@@ -253,6 +286,9 @@ async def locked_run(args):
             except Exception as exc:
                 if owned and str(exc)=='missing_or_cross_workspace_document':invalidated.add(candidate['id'])
                 report['errors'].append({'candidate_id':candidate['id'],'error':type(exc).__name__+': '+str(exc)})
+            finally:
+                # В том числе при continue для отложенных кандидатов.
+                checkpoint_attempt(state, report, run_dir)
             save(run_dir/'report.json',report)
         existing_ids={}
         for candidate in snap['candidates']:
@@ -286,8 +322,7 @@ async def locked_run(args):
         if await _route_fingerprint(client)!=route:raise RuntimeError('route_changed')
         save(run_dir/'publications.json',records)
         report['coverage_complete']=not report['deferred'] and len(report['results'])==len(candidates)
-        report['blocked_requests']=len({b['request_key'] for b in report['blocked']
-                                        if b['reason']!='capacity'})
+        report['blocked_requests']=blocked_request_count(report['blocked'])
         report['new_analyses']=new_count
         # Положительное решение локально для полностью проверенного claim.
         # Ошибка другого кандидата не отменяет его; отзыв по отсутствию требует
@@ -302,11 +337,13 @@ async def locked_run(args):
                 if await owned_binding(session,args.workspaces)!=snap['owned_binding']:
                     raise ValueError('publication_generation_changed')
                 current=await source_rows(session,snap['source_ids'],args.workspaces)
-                if digest(current)!=snap['source_binding']:raise ValueError('source_changed_before_publication')
-                report['published_ids']=await publish_records(session,records,run_id=run_id)
+                if publication_source_binding(current) != snap['publication_source_binding']:
+                    raise ValueError('source_changed_before_publication')
+                report['source_score_changed'] = digest(current) != snap['source_binding']
+                published_ids=await publish_records(session,records,run_id=run_id)
                 # Известно изменившиеся доказательства нельзя сохранять как актуальные
                 # из-за ошибки другого кандидата. Запись остаётся в discovery для повторной проверки.
-                quarantine=sorted(invalidated-set(report['published_ids']))
+                quarantine=sorted(invalidated-set(published_ids))
                 if quarantine:await session.execute(text("""
                     UPDATE emerging_signals SET signal_stage='fading',updated_at=NOW(),
                       explainability=explainability || jsonb_build_object(
@@ -323,16 +360,20 @@ async def locked_run(args):
                     WHERE workspace_id=ANY(:workspaces) AND signal_key LIKE :owned
                       AND NOT (id=ANY(:ids)) AND signal_stage<>'fading'
                 """),{'workspaces':args.workspaces,'owned':PREFIX+'%',
-                       'ids':report['published_ids'],'run_id':run_id})
+                       'ids':published_ids,'run_id':run_id})
                 await session.commit()
+                report['published_ids']=published_ids
         save(run_dir/'report.json',report)
-        save(state/'latest.json',{'run_id':run_id,'report':str(run_dir/'report.json'),
-            'metrics_run_id':getattr(args, 'metrics_run_id', None),
-            'apply':args.apply,'completed':len(report['results']),'deferred':len(report['deferred']),
-            'blocked_requests':report['blocked_requests'],'blocked_candidates':len(report['blocked']),
-            'errors':len(report['errors']),'published':len(report['published_ids']),
-            'pending_review':len(report['pending_review'])})
+        summary = run_summary(report, run_dir, incomplete=False)
+        save(state/'latest.json', summary)
+        if args.apply and report['metrics_run_id']:
+            save(state/'latest-attempt.json', summary)
         return report
+    except (Exception, asyncio.CancelledError) as exc:
+        report['failure_type'] = type(exc).__name__
+        checkpoint_attempt(state, report, run_dir)
+        save(run_dir/'report.json', report)
+        raise
     finally:
         await client.close()
 

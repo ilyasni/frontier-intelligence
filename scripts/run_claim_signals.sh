@@ -14,9 +14,9 @@ docker compose run --rm --no-deps -T \
   --entrypoint python admin scripts/refresh_claim_signals.py \
   --metrics-run-id "$metrics_run_id" --state-dir /claim-state --workspaces design auto_hmi ai_trends "$@" || status=$?
 
-# Код 1 может означать завершённый отчёт с ошибками анализа или падение
-# до сохранения. Точный идентификатор не даст опубликовать старый снимок.
-if [[ " $* " == *" --apply "* && " $* " != *" --lifecycle-only "* && $status -le 2 ]]; then
+# Даже после аварийного выхода контейнера может остаться снимок текущей
+# попытки. Экспортёр сверяет идентификатор и не берёт данные чужого запуска.
+if [[ " $* " == *" --apply "* && " $* " != *" --lifecycle-only "* ]]; then
   python3 -B scripts/export_claim_metrics.py "$claim_state/latest.json" \
     "$PWD/prometheus/textfile" "$metrics_run_id" || {
     if [[ $status == 0 || $status == 2 ]]; then status=1; fi
